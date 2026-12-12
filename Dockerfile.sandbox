@@ -19,6 +19,11 @@ RUN npm install -g pnpm@10.34.9
 RUN printf '%s\n' 'export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt' \
     > /etc/profile.d/10-benny-ca.sh
 
+# node-gyp otherwise downloads Node's headers from nodejs.org, which the egress proxy refuses (it
+# allows only the npm registry). The node image already ships them under /usr/local/include/node.
+RUN test -f /usr/local/include/node/node.h \
+    && printf '%s\n' 'export npm_config_nodedir=/usr/local' > /etc/profile.d/20-benny-node-headers.sh
+
 RUN mkdir -p /workspace /var/pnpm-store /var/lib/servers
 
 CMD ["sleep", "infinity"]
