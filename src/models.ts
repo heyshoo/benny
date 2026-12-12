@@ -2,6 +2,7 @@ import { createModels, type Provider } from "@earendil-works/pi-ai/models";
 import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
 import { OPENCODE_GO_MODELS } from "@earendil-works/pi-ai/providers/opencode-go.models";
 import type { ProviderHeaders } from "@earendil-works/pi-ai";
+import { PI_MODEL_IDS } from "./model-choice";
 
 // Which model answers, and how it is called: the default model on OpenCode Go with the Worker's
 // API key, plus the old Workers AI model reference, so conversations that stored it still resolve.
@@ -17,13 +18,24 @@ const legacyModel = {
 };
 
 /**
- * Every model reference Benny writes or has written (the git history of this file has no other);
- * `src/harness.ts` sets their compaction limit once at startup.
+ * Every model reference Benny can run, or has written (the git history of this file has no other);
+ * `src/harness.ts` sets their compaction limit once at startup. A request may pick any of
+ * `PI_MODEL_IDS`, so each of those is here too, the default one and the legacy one included once.
+ * The type is loose because the catalog's entries carry literal ids, and only these three fields
+ * are read.
  */
-export const modelsInUse = [defaultModel, legacyModel] as const;
+export const modelsInUse: readonly { provider: string; id: string; contextWindow: number }[] = [
+    ...new Map(
+        // The Go provider's own entries, so an id in `PI_MODEL_IDS` is read without indexing the type.
+        [defaultModel, legacyModel, ...Object.values(OPENCODE_GO_MODELS)
+            .filter((model) => model.provider === defaultModel.provider && PI_MODEL_IDS.includes(model.id))]
+            .map((model) => [`${model.provider}/${model.id}`, model] as const),
+    ).values(),
+];
 
 export const createAssistantModels = (
-    apiKey: string | undefined,
+    // Read at each model call: a non-original App spends on its own key (`appSetting`).
+    apiKey: () => string | undefined,
     enabled: boolean,
 ) => {
     const models = createModels();
@@ -33,11 +45,12 @@ export const createAssistantModels = (
         options?: T,
     ) => {
         if (!enabled) throw new Error("AI is disabled locally. Start pnpm dev:ai.");
-        if (!apiKey?.trim())
+        const key = apiKey();
+        if (!key?.trim())
             throw new Error("OpenCode Go API key is not configured.");
 
         return {
-            apiKey,
+            apiKey: key,
             headers: { ...options?.headers, "User-Agent": "pi-durable-chat/1.0" },
         };
     };

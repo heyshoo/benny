@@ -46,6 +46,10 @@ export class AgentService extends WorkerEntrypoint<AgentWorkerEnv> {
         return agentStub(this.env, agentName).destroyContainer(reason)
     }
 
+    destroyIdleContainer(agentName: string, reason: string): Promise<boolean> {
+        return agentStub(this.env, agentName).destroyIdleContainer(reason)
+    }
+
     taskReport(agentName: string, taskId: string): Promise<AgentTaskState> {
         return agentStub(this.env, agentName).taskReport(taskId)
     }

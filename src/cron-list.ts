@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import cronstrue from 'cronstrue'
-import { github } from './bot'
+import { originalAppBot } from './bot'
 import { readCronCopies, type CronRecord } from './crons'
 import { firingLimitWords } from './cron-limit'
 import { requireAccess, withDesignSystem } from './owner-page'
@@ -29,7 +29,8 @@ type CronRow = {
     firings: CronRecord['firings']
 }
 
-const toCronRow = (record: CronRecord): CronRow => {
+const toCronRow = async (record: CronRecord): Promise<CronRow> => {
+    const { github } = await originalAppBot()
     const { owner, repo, prNumber } = github.decodeThreadId(record.threadId)
     let scheduleWords = record.expression
     try {
@@ -68,5 +69,5 @@ cronList.get('/crons', (c) => c.html(withDesignSystem(cronListPage)))
 
 cronList.get('/api/crons', async (c) => {
     const records = await readCronCopies()
-    return c.json({ crons: records.map(toCronRow) })
+    return c.json({ crons: await Promise.all(records.map(toCronRow)) })
 })

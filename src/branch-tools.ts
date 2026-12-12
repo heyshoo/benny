@@ -7,8 +7,8 @@ import {
     type BranchCopy,
     type RunWriteKind,
     type ThreadWork,
-} from './github-contract'
-import { BENNY_LOGIN, prSize, WRITE_REFUSED_TEXT, type Octokit } from './github-tools'
+} from './github/contract'
+import { prSize, WRITE_REFUSED_TEXT, type Octokit } from './github/tools'
 import { log } from './log'
 import type { SandboxClient } from './sandbox-contract'
 
@@ -22,6 +22,8 @@ import type { SandboxClient } from './sandbox-contract'
 /** What the branch tools ask `PiAgent` about the thread and the run. */
 export type BranchToolsAccess = {
     octokit: () => Promise<Octokit>
+    /** Benny's GitHub login (`<slug>[bot]`): the author of a PR it opened. */
+    bennyLogin: () => string
     /** The thread: its repo, whether it is an issue or a PR, and its number. */
     thread: () => Promise<{ owner: string; repo: string; type: 'issue' | 'pr'; number: number }>
     threadWork: () => Promise<ThreadWork | null>
@@ -48,7 +50,7 @@ const MAX_WRITE_FILES_BYTES = 16 * 1024 * 1024
 class Refusal extends Error {}
 
 export const branchTools = (access: BranchToolsAccess) => {
-    const { octokit, thread, threadWork, saveThreadWork, clearThreadWork, branchCopy, runMayWrite, countRunWrite, sandbox, switchSandboxToBranch, currentRunId } = access
+    const { octokit, thread, threadWork, saveThreadWork, clearThreadWork, branchCopy, runMayWrite, countRunWrite, sandbox, switchSandboxToBranch, currentRunId, bennyLogin } = access
 
     // A fresh installation token for a `BranchDO` call; it goes into request headers only.
     const installationToken = async () => ((await (await octokit()).auth({ type: 'installation' })) as { token: string }).token
@@ -126,7 +128,7 @@ export const branchTools = (access: BranchToolsAccess) => {
                     if (pr.state === 'closed') throw new Refusal(`PR #${number} is ${pr.merged ? 'merged' : 'closed'}. Ask on an issue for new work.`)
                     // Benny's own PR gets more commits only on a branch named bobby/... (plan 4.1): a
                     // head someone renamed is a person's branch now.
-                    const ownPr = pr.user?.login === BENNY_LOGIN && pr.head.ref.startsWith('bobby/')
+                    const ownPr = pr.user?.login === bennyLogin() && pr.head.ref.startsWith('bobby/')
                     work = ownPr
                         ? { branch: pr.head.ref, baseBranch: pr.base.ref, prNumber: number }
                         : { branch: `bobby/pr-${number}`, baseBranch: pr.head.ref, prNumber: null }

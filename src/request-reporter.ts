@@ -1,5 +1,5 @@
 import type { RequestUsage } from './pi-agent'
-import { BOT_USERNAME, bot, github } from './bot'
+import type { AppBot } from './bot'
 import { TASK_FAILURE_TEXTS } from './claude-code-run'
 import { log } from './log'
 import { appendToWindow } from './thread-window'
@@ -7,8 +7,8 @@ import { appendToWindow } from './thread-window'
 // Everything a request shows on GitHub: the status comment, the reply, and the reactions on the
 // comment that asked. A run outlives the webhook that started it, so the agent reports itself.
 
-// `bot.ts` imports this file and this file imports `bot.ts`. Use `bot` and `github` only inside
-// functions, never at module level.
+// `bot.ts` builds one reporter per App (`requestReporter`), so nothing here reads a bot at module
+// level: every function takes its `bot`, `github` and slug from the `AppBot` it was built with.
 
 // The paused mark lives in ChatStateDO, so checking it wakes no PiAgent. The prefix keeps it
 // clear of the SDK's own keys (subscriptions, locks, thread state).
@@ -38,7 +38,7 @@ const failureText = (reason: string) => {
 }
 
 // The reply footnote (requirements 22, 48), for example:
-// "Benny worked 4.2 min · read de41bf6 + PR head 8407df8 · 42 turns, 88k context (2.3M sent, 96% cached), 34k out · 12 tool calls (3 web searches, 2 web fetches) · sandbox: 2 calls, 49 s (19 s install)".
+// "Benny worked 4.2 min · kimi-k3 · read de41bf6 + PR head 8407df8 · 42 turns, 88k context (2.3M sent, 96% cached), 34k out · 12 tool calls (3 web searches, 2 web fetches) · sandbox: 2 calls, 49 s (19 s install)".
 const formatAgentTime = (ms: number) => {
     const seconds = Math.round(ms / 1000)
     return seconds < 60 ? `${seconds} s` : `${(ms / 60_000).toFixed(1)} min`
@@ -64,7 +64,7 @@ const formatTokenCount = (count: number) => {
 
 const SHORT_SHA_CHARS = 7
 
-const formatFootnote = (usage: RequestUsage, commit: string | undefined, prHead: string | null) => {
+const formatFootnote = (usage: RequestUsage, model: string, commit: string | undefined, prHead: string | null) => {
     // The commits the answer read. GitHub turns a short sha into a link to the commit.
     const prPart = prHead ? ` + PR head ${prHead.slice(0, SHORT_SHA_CHARS)}` : ''
     const commitsRead = commit ? ` · read ${commit.slice(0, SHORT_SHA_CHARS)}${prPart}` : ''
@@ -97,7 +97,8 @@ const formatFootnote = (usage: RequestUsage, commit: string | undefined, prHead:
     const claudeCodePart = usage.claudeCodeTasks > 0
         ? ` · Claude Code: ${usage.claudeCodeTasks} task${usage.claudeCodeTasks === 1 ? '' : 's'}, $${usage.claudeCodeCostUsd.toFixed(2)} at list price`
         : ''
-    return `<sub>Benny worked ${formatAgentTime(usage.ms)}${commitsRead} · ` +
+    // The model that answered, first after the time: the reader can tell which one they got.
+    return `<sub>Benny worked ${formatAgentTime(usage.ms)} · ${model}${commitsRead} · ` +
         `${tokenPart} · ` +
         `${usage.toolCalls} tool call${usage.toolCalls === 1 ? '' : 's'}${webCallsPart}${sandboxPart}${claudeCodePart}</sub>`
 }
@@ -110,61 +111,6 @@ const bestEffort = async (threadId: string, requestId: string, step: string, act
     } catch (error) {
         log('request report step failed', { threadId, requestId, step, error: String(error) })
     }
-}
-
-/** Puts `text` on a status comment; a failing edit must not stop the steps after it. */
-const editStatus = (threadId: string, requestId: string, statusId: string, text: string, kind: string) =>
-    bestEffort(threadId, requestId, 'edit status comment', async () => {
-        await github.editMessage(threadId, statusId, text)
-        log('request reported', { threadId, requestId, kind })
-    })
-
-/** Posts the status comment; returns its message id. `bot.ts` posts it before the slow steps. */
-export const postStatus = async (threadId: string, requestId: string): Promise<string> => {
-    await bot.initialize()
-    // The id is how every later report finds this comment, so a failure here must reach the caller.
-    const { id: statusId } = await github.postMessage(threadId, '⏳ Benny is working on this. Started just now.')
-    log('request reported', { threadId, requestId, kind: 'status' })
-    return statusId
-}
-
-/** Edits the status comment to show how long the request's run has worked. */
-export const updateStatus = async (threadId: string, requestId: string, statusId: string, elapsedMs: number): Promise<void> => {
-    await bot.initialize()
-    await github.editMessage(threadId, statusId, `⏳ Benny is working on this. Time so far: ${formatAgentTime(elapsedMs)}.`)
-    log('request reported', { threadId, requestId, kind: 'status' })
-}
-
-/** Edits a follower's status comment: its request joined the run that was already working. */
-export const reportFollowerJoined = async (threadId: string, requestId: string, statusId: string): Promise<void> => {
-    await bot.initialize()
-    await editStatus(threadId, requestId, statusId, joinedText, 'joined')
-}
-
-/** Posts the reply with its usage footnote, deletes the status comment, records the reply for the decision model, and swaps 👀 for 👍. */
-export const reportReply = async (input: {
-    threadId: string; requestMessageId: string; statusId: string; text: string; usage: RequestUsage
-    commit: string | undefined; prHead: string | null
-}): Promise<void> => {
-    await bot.initialize()
-    const { threadId, requestMessageId, statusId, text, usage, commit, prHead } = input
-
-    // The reply is the one thing the reader came for. If it cannot be posted, the caller must
-    // report the failure, so this error is not caught here.
-    const sent = await github.postMessage(threadId, `${text}\n\n${formatFootnote(usage, commit, prHead)}`)
-    log('request reported', { threadId, requestId: requestMessageId, kind: 'reply' })
-
-    // The reply is already on GitHub, so the remaining steps are best effort: one failing step
-    // must not stop the others. The window holds the reply itself; the footnote is only for
-    // GitHub readers.
-    await bestEffort(threadId, requestMessageId, 'record reply', async () => {
-        await appendToWindow(bot.getState(), threadId, {
-            messageId: sent.id, author: BOT_USERNAME, isBenny: true, text, createdAt: Date.now(),
-        })
-    })
-    await bestEffort(threadId, requestMessageId, 'delete status comment', () => github.deleteMessage(threadId, statusId))
-    await bestEffort(threadId, requestMessageId, 'add thumbs up', () => github.addReaction(threadId, requestMessageId, 'thumbs_up'))
-    await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
 }
 
 /**
@@ -180,90 +126,173 @@ export type FollowerEnd =
     | { kind: 'paused'; marked: boolean }
     | { kind: 'failed'; reason: string }
 
-/**
- * Ends a follower's request: the text its run's leader ended with, and 👀 off. An answered run
- * deletes the status comment and swaps 👀 for 👍 instead. Never a reply: the leader's one reply
- * answers every request in the run.
- */
-export const reportFollowerEnded = async (input: {
-    threadId: string
-    requestMessageId: string
-    statusId: string
-    end: FollowerEnd
-}): Promise<void> => {
-    await bot.initialize()
-    const { threadId, requestMessageId, statusId, end } = input
+export type RequestReporter = ReturnType<typeof requestReporter>
 
-    if (end.kind === 'answered') {
+/**
+ * The reporter of one App: every write it makes goes through that App's own `bot` and `github`,
+ * and its own replies name its own slug.
+ */
+export const requestReporter = (appBot: AppBot) => {
+    const { app, bot, github } = appBot
+
+    /** Puts `text` on a status comment; a failing edit must not stop the steps after it. */
+    const editStatus = (threadId: string, requestId: string, statusId: string, text: string, kind: string) =>
+        bestEffort(threadId, requestId, 'edit status comment', async () => {
+            await github.editMessage(threadId, statusId, text)
+            log('request reported', { threadId, requestId, kind })
+        })
+
+    /** Posts the status comment; returns its message id. `bot.ts` posts it before the slow steps. */
+    const postStatus = async (threadId: string, requestId: string): Promise<string> => {
+        await bot.initialize()
+        // The id is how every later report finds this comment, so a failure here must reach the caller.
+        const { id: statusId } = await github.postMessage(threadId, '⏳ Benny is working on this. Started just now.')
+        log('request reported', { threadId, requestId, kind: 'status' })
+        return statusId
+    }
+
+    /** Edits the status comment to show how long the request's run has worked. */
+    const updateStatus = async (threadId: string, requestId: string, statusId: string, elapsedMs: number): Promise<void> => {
+        await bot.initialize()
+        await github.editMessage(threadId, statusId, `⏳ Benny is working on this. Time so far: ${formatAgentTime(elapsedMs)}.`)
+        log('request reported', { threadId, requestId, kind: 'status' })
+    }
+
+    /** Edits a follower's status comment: its request joined the run that was already working. */
+    const reportFollowerJoined = async (threadId: string, requestId: string, statusId: string): Promise<void> => {
+        await bot.initialize()
+        await editStatus(threadId, requestId, statusId, joinedText, 'joined')
+    }
+
+    /** Posts the reply with its usage footnote, deletes the status comment, records the reply for the decision model, and swaps 👀 for 👍. */
+    const reportReply = async (input: {
+        threadId: string; requestMessageId: string; statusId: string; text: string; usage: RequestUsage
+        /** The model the thread ran on, for the footnote. */
+        model: string
+        commit: string | undefined; prHead: string | null
+    }): Promise<void> => {
+        await bot.initialize()
+        const { threadId, requestMessageId, statusId, text, usage, model, commit, prHead } = input
+
+        // The reply is the one thing the reader came for. If it cannot be posted, the caller must
+        // report the failure, so this error is not caught here.
+        const sent = await github.postMessage(threadId, `${text}\n\n${formatFootnote(usage, model, commit, prHead)}`)
+        log('request reported', { threadId, requestId: requestMessageId, kind: 'reply' })
+
+        // The reply is already on GitHub, so the remaining steps are best effort: one failing step
+        // must not stop the others. The window holds the reply itself; the footnote is only for
+        // GitHub readers.
+        await bestEffort(threadId, requestMessageId, 'record reply', async () => {
+            await appendToWindow(bot.getState(), threadId, {
+                messageId: sent.id, author: app.slug, isBenny: true, text, createdAt: Date.now(),
+            })
+        })
         await bestEffort(threadId, requestMessageId, 'delete status comment', () => github.deleteMessage(threadId, statusId))
         await bestEffort(threadId, requestMessageId, 'add thumbs up', () => github.addReaction(threadId, requestMessageId, 'thumbs_up'))
         await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
-        return
     }
 
-    const text =
-        end.kind === 'joined' ? joinedText :
-        end.kind === 'stopped' ? stoppedText :
-        end.kind === 'paused' ? pausedText(end.marked) :
-        failureText(end.reason)
-    await editStatus(threadId, requestMessageId, statusId, text, end.kind)
-    await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
-}
+    /**
+     * Ends a follower's request: the text its run's leader ended with, and 👀 off. An answered run
+     * deletes the status comment and swaps 👀 for 👍 instead. Never a reply: the leader's one reply
+     * answers every request in the run.
+     */
+    const reportFollowerEnded = async (input: {
+        threadId: string
+        requestMessageId: string
+        statusId: string
+        end: FollowerEnd
+    }): Promise<void> => {
+        await bot.initialize()
+        const { threadId, requestMessageId, statusId, end } = input
 
-/** Turns the status comment into an error message and swaps 👀 for 😕. */
-export const reportFailure = async (input: { threadId: string; requestMessageId: string; statusId: string; reason: string }): Promise<void> => {
-    await bot.initialize()
-    const { threadId, requestMessageId, statusId, reason } = input
+        if (end.kind === 'answered') {
+            await bestEffort(threadId, requestMessageId, 'delete status comment', () => github.deleteMessage(threadId, statusId))
+            await bestEffort(threadId, requestMessageId, 'add thumbs up', () => github.addReaction(threadId, requestMessageId, 'thumbs_up'))
+            await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
+            return
+        }
 
-    // The status comment already exists, so every step here is best effort: one failing step
-    // must not stop the others, and a thrown error would leave the remaining steps undone.
-    await editStatus(threadId, requestMessageId, statusId, failureText(reason), 'failure')
-    await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
-    await bestEffort(threadId, requestMessageId, 'add confused', () => github.addReaction(threadId, requestMessageId, 'confused'))
-}
-
-/**
- * Turns the status comment into "stopped at 30 minutes" and marks the thread paused. Returns
- * whether the mark is set, which decides the text: without the mark the bot does not treat a plain
- * reply as a go-ahead, so the text must not promise one.
- */
-export const reportPaused = async (input: { threadId: string; requestMessageId: string; statusId: string }): Promise<boolean> => {
-    await bot.initialize()
-    const { threadId, requestMessageId, statusId } = input
-
-    // The mark is set first, not best effort: the text below depends on it.
-    let marked = false
-    try {
-        await setPaused(threadId, true)
-        marked = true
-    } catch (error) {
-        log('request report step failed', { threadId, requestId: requestMessageId, step: 'mark thread paused', error: String(error) })
+        const text =
+            end.kind === 'joined' ? joinedText :
+            end.kind === 'stopped' ? stoppedText :
+            end.kind === 'paused' ? pausedText(end.marked) :
+            failureText(end.reason)
+        await editStatus(threadId, requestMessageId, statusId, text, end.kind)
+        await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
     }
 
-    // The text names the limit itself (30 min), not the elapsed time, so it reads the same every time.
-    await editStatus(threadId, requestMessageId, statusId, pausedText(marked), 'paused')
-    await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
-    return marked
-}
+    /** Turns the status comment into an error message and swaps 👀 for 😕. */
+    const reportFailure = async (input: { threadId: string; requestMessageId: string; statusId: string; reason: string }): Promise<void> => {
+        await bot.initialize()
+        const { threadId, requestMessageId, statusId, reason } = input
 
-/** Turns the status comment into "stopped on request" and removes 👀. */
-export const reportStopped = async (input: { threadId: string; requestMessageId: string; statusId: string }): Promise<void> => {
-    await bot.initialize()
-    const { threadId, requestMessageId, statusId } = input
+        // The status comment already exists, so every step here is best effort: one failing step
+        // must not stop the others, and a thrown error would leave the remaining steps undone.
+        await editStatus(threadId, requestMessageId, statusId, failureText(reason), 'failure')
+        await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
+        await bestEffort(threadId, requestMessageId, 'add confused', () => github.addReaction(threadId, requestMessageId, 'confused'))
+    }
 
-    await editStatus(threadId, requestMessageId, statusId, stoppedText, 'stopped')
-    await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
-}
+    /**
+     * Turns the status comment into `text` as written, for a request Benny will not run (a model the
+     * App may not pick): it is no error, so the text neither says "error" nor asks for a retry.
+     */
+    const reportRefusal = async (input: { threadId: string; requestMessageId: string; statusId: string; text: string }): Promise<void> => {
+        await bot.initialize()
+        const { threadId, requestMessageId, statusId, text } = input
+        await editStatus(threadId, requestMessageId, statusId, text, 'refusal')
+        await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
+    }
 
-/** Whether the thread waits for a go-ahead. Kept in ChatStateDO, so checking it wakes no PiAgent. */
-export const isPaused = async (threadId: string): Promise<boolean> => {
-    await bot.initialize()
-    return (await bot.getState().get<boolean>(pausedKey(threadId))) === true
-}
+    /**
+     * Turns the status comment into "stopped at 30 minutes" and marks the thread paused. Returns
+     * whether the mark is set, which decides the text: without the mark the bot does not treat a plain
+     * reply as a go-ahead, so the text must not promise one.
+     */
+    const reportPaused = async (input: { threadId: string; requestMessageId: string; statusId: string }): Promise<boolean> => {
+        await bot.initialize()
+        const { threadId, requestMessageId, statusId } = input
 
-/** Sets or clears the paused mark. */
-export const setPaused = async (threadId: string, paused: boolean): Promise<void> => {
-    await bot.initialize()
-    if (paused) await bot.getState().set(pausedKey(threadId), true)
-    else await bot.getState().delete(pausedKey(threadId))
+        // The mark is set first, not best effort: the text below depends on it.
+        let marked = false
+        try {
+            await setPaused(threadId, true)
+            marked = true
+        } catch (error) {
+            log('request report step failed', { threadId, requestId: requestMessageId, step: 'mark thread paused', error: String(error) })
+        }
+
+        // The text names the limit itself (30 min), not the elapsed time, so it reads the same every time.
+        await editStatus(threadId, requestMessageId, statusId, pausedText(marked), 'paused')
+        await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
+        return marked
+    }
+
+    /** Turns the status comment into "stopped on request" and removes 👀. */
+    const reportStopped = async (input: { threadId: string; requestMessageId: string; statusId: string }): Promise<void> => {
+        await bot.initialize()
+        const { threadId, requestMessageId, statusId } = input
+
+        await editStatus(threadId, requestMessageId, statusId, stoppedText, 'stopped')
+        await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
+    }
+
+    /** Whether the thread waits for a go-ahead. Kept in ChatStateDO, so checking it wakes no PiAgent. */
+    const isPaused = async (threadId: string): Promise<boolean> => {
+        await bot.initialize()
+        return (await bot.getState().get<boolean>(pausedKey(threadId))) === true
+    }
+
+    /** Sets or clears the paused mark. */
+    const setPaused = async (threadId: string, paused: boolean): Promise<void> => {
+        await bot.initialize()
+        if (paused) await bot.getState().set(pausedKey(threadId), true)
+        else await bot.getState().delete(pausedKey(threadId))
+    }
+
+    return {
+        postStatus, updateStatus, reportFollowerJoined, reportReply, reportFollowerEnded,
+        reportFailure, reportRefusal, reportPaused, reportStopped, isPaused, setPaused,
+    }
 }

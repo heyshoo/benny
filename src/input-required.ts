@@ -1,17 +1,18 @@
-import { bot } from './bot'
-import { httpStatus, lowerRepoName } from './github-contract'
-import type { Octokit } from './github-tools'
+import type { AppBot } from './bot'
+import { httpStatus, lowerRepoName } from './github/contract'
+import type { Octokit } from './github/tools'
 import { log, type LogIds } from './log'
-import { INPUT_REQUIRED_PREFIX, withoutTitleMark, withTitleMark } from './title-marks'
+import { INPUT_REQUIRED_PREFIX, withoutTitleMark, withTitleMark } from './github/title-marks'
 
 // The waiting mark (`docs/input-required/plan.md`): a `[INPUT_REQUIRED] ` title prefix plus an
 // `input-required` label on an issue or PR that waits for a writer. `PiAgent` sets it after a reply
 // the decision model says waits, a pause, or a PR made ready; `bot.ts` clears it when a writer
 // comments.
 
-// `bot.ts` imports this file and this file imports `bot.ts`. Use `bot` only inside functions, never
-// at module level. `PiAgent` has no webhook that connected the state store, so each function here
-// calls `bot.initialize()` before it reads or writes the mark.
+// The mark lives in the bot's ChatStateDO, so each function takes the `AppBot` of the App whose
+// thread it marks: `bot.ts` builds one file-level bot per App. `PiAgent` has no webhook that
+// connected the state store, so each function here calls `bot.initialize()` before it reads or
+// writes the mark.
 
 const INPUT_REQUIRED_LABEL = 'input-required'
 const LABEL_COLOR = 'd93f0b'
@@ -28,7 +29,8 @@ const markKey = ({ owner, repo, number }: MarkTarget) => `inputRequired:${lowerR
  * reaches GitHub is always one a writer's comment clears. A failure is logged, never thrown (plan
  * rule 14), and `octokit` is called inside, so a missing installation cannot throw either.
  */
-export const setInputRequired = async (octokit: () => Promise<Octokit>, target: MarkTarget, logIds: LogIds & { reason: string }) => {
+export const setInputRequired = async (appBot: AppBot, octokit: () => Promise<Octokit>, target: MarkTarget, logIds: LogIds & { reason: string }) => {
+    const { bot } = appBot
     const { owner, repo, number } = target
     try {
         await bot.initialize()
@@ -51,13 +53,15 @@ export const setInputRequired = async (octokit: () => Promise<Octokit>, target: 
 }
 
 /** Whether the target has the mark, from ChatStateDO only. */
-export const hasInputRequired = async (target: MarkTarget) => {
+export const hasInputRequired = async (appBot: AppBot, target: MarkTarget) => {
+    const { bot } = appBot
     await bot.initialize()
     return (await bot.getState().get<boolean>(markKey(target))) === true
 }
 
 /** Takes the prefix and the label off the target. A failure is logged, never thrown (plan rule 14). */
-export const clearInputRequired = async (octokit: Octokit, target: MarkTarget, logIds: LogIds) => {
+export const clearInputRequired = async (appBot: AppBot, octokit: Octokit, target: MarkTarget, logIds: LogIds) => {
+    const { bot } = appBot
     const { owner, repo, number } = target
     try {
         await bot.initialize()

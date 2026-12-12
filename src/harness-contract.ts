@@ -39,6 +39,11 @@ export type RunUsage = {
  * `wait` on an id submitted before still settles.
  */
 export type Harness = {
+    /**
+     * Whether the model can run commands in the thread's sandbox. Claude Code runs them in its own
+     * container and is never served the sandbox tools, so its runs leave the sandbox alone.
+     */
+    readonly usesSandbox: boolean
     /** Messages in the thread's conversation so far; a footnote counts only those after a request's count. */
     messageCount(): Promise<number>
     /**
@@ -48,6 +53,11 @@ export type Harness = {
     submit(prompt: string): Promise<{ operationId: string; joined: boolean }>
     /** Starts a run of its own; throws, and keeps nothing, while another run is working. */
     startRunWhenIdle(prompt: string): Promise<{ operationId: string }>
+    /**
+     * The model for the thread's next runs; a running run keeps its model. `modelId` is the word a
+     * request used for it (`src/model-choice.ts`).
+     */
+    setModel(modelId: string): Promise<void>
     /** Waits until the request settles; for one that already did, answers at once. */
     wait(operationId: string): Promise<RunResult>
     /** Aborts one request (withdraws it if queued), or, with no id, every running and queued one. */
@@ -56,4 +66,9 @@ export type Harness = {
     hideTools(toolNames: readonly string[]): Promise<void>
     /** What the messages after the first `messageCountBefore` used. */
     usageSince(messageCountBefore: number): Promise<RunUsage>
+    /**
+     * Stops the harness's container once the run's last request is reported, when nothing runs in
+     * it. Never throws: a failure is logged, and the container's idle timeout stops it later.
+     */
+    stopIdleContainer(reason: string, runId: string): Promise<void>
 }

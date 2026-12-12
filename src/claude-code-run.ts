@@ -19,6 +19,7 @@ export type AgentServiceMethods = {
     taskReport(agentName: string, taskId: string): Promise<AgentTaskState>
     workspaceKey(agentName: string): Promise<string | undefined>
     copyWorkspace(agentName: string, copy: WorkspaceCopy): Promise<void>
+    destroyIdleContainer(agentName: string, reason: string): Promise<boolean>
 }
 
 /** The binding name of `AgentService` in `cloudflare.config.ts`. */
@@ -115,6 +116,13 @@ const SESSION_KEY = 'claudeCode:sessionId'
  */
 const SESSION_COST_KEY = 'claudeCode:sessionCost'
 type SessionCost = { sessionId: string; totalUsd: number }
+/**
+ * The model a thread runs on until a request picks another (`setModel`). `agent/run.mjs` cannot
+ * import it, so its own `MODEL` holds the same id.
+ */
+export const CLAUDE_CODE_DEFAULT_MODEL = 'claude-opus-5-5'
+/** The model the thread's next tasks run on; absent means `CLAUDE_CODE_DEFAULT_MODEL`. */
+const MODEL_KEY = 'claudeCode:model'
 
 /**
  * Appended to Claude Code's system prompt: Benny's voice and reply shapes, the same words pi gets
@@ -200,6 +208,17 @@ export const copyWorkspaceWhenStale = async (agentService: AgentServiceMethods, 
 }
 
 /**
+ * Asks `AgentDO` how a task stands. An object an RPC call returns holds that call open until it is
+ * disposed: undisposed, each poll kept the `AgentService` call, and this `PiAgent`, awake ~15
+ * minutes after the reply. The fields stay readable after the dispose.
+ */
+const askTaskReport = async (agentService: AgentServiceMethods, agentName: string, taskId: string): Promise<AgentTaskState> => {
+    const state = await agentService.taskReport(agentName, taskId)
+    ;(state as Partial<Disposable>)[Symbol.dispose]?.()
+    return state
+}
+
+/**
  * Asks `AgentDO` how `task` stands every `pollMs` until it ends, and returns its report. A poll that
  * fails is retried (a dropped connection loses a poll, not the task) until polls have failed for
  * `unreachableMs`. A task `AgentDO` does not know is lost; one still running `overLimitMs` past its
@@ -214,7 +233,7 @@ export const followTask = async (
     for (;;) {
         let state: AgentTaskState
         try {
-            state = await agentService.taskReport(agentName, taskId)
+            state = await askTaskReport(agentService, agentName, taskId)
             failingSince = undefined
         } catch (error) {
             failingSince ??= polling.now()
@@ -257,7 +276,7 @@ export const startAndFollowTask = async (
     try {
         await agentService.startTask(agentName, task)
     } catch (error) {
-        const state = await agentService.taskReport(agentName, task.taskId).catch(() => ({ state: 'unknown' }) as const)
+        const state = await askTaskReport(agentService, agentName, task.taskId).catch(() => ({ state: 'unknown' }) as const)
         if (state.state === 'unknown') throw error
         log('agent task start answered with an error, but the task started', { runId: task.runId, taskId: task.taskId, error: String(error) })
     }
@@ -269,6 +288,7 @@ export const startAndFollowTask = async (
 const isToolNamed = (toolName: string, bennyName: string, claudeName: string) => toolName === claudeName || toolName.endsWith(`__${bennyName}`)
 
 export class ClaudeCodeRun implements Harness {
+    readonly usesSandbox = false
     readonly #options: ClaudeCodeRunOptions
     readonly #store: SyncKvStorage
     /** Waits by operation id, resolved when the run settles. Lost on an eviction; `wait` adds them back. */
@@ -377,6 +397,20 @@ export class ClaudeCodeRun implements Harness {
      * not use is neither listed nor run.
      */
     async hideTools(): Promise<void> {}
+
+    /** Stored, because a task is `AgentDO`'s to run: every task this class starts carries it. */
+    async setModel(modelId: string): Promise<void> {
+        this.#store.put<string>(MODEL_KEY, modelId)
+    }
+
+    async stopIdleContainer(reason: string, runId: string): Promise<void> {
+        const { agentService, agentName } = this.#options
+        try {
+            await agentService.destroyIdleContainer(agentName, reason)
+        } catch (error) {
+            log('agent container stop failed', { runId, reason, error: String(error) })
+        }
+    }
 
     /** Adds up the tasks from `messageCountBefore` on. Claude Code has no sandbox tools and no `claude_code` tool, so those stay 0. */
     async usageSince(messageCountBefore: number): Promise<RunUsage> {
@@ -524,6 +558,7 @@ export class ClaudeCodeRun implements Harness {
                 resumeSessionId: sessionId,
                 taskId,
                 runId: runId ?? taskId,
+                model: this.#store.get<string>(MODEL_KEY),
                 ...(tools ? { mcpUrl, mcpToken: tools.token } : {}),
                 timeoutSeconds: TASK_LIMIT_SECONDS,
             }

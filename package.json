@@ -18,14 +18,21 @@
 		"typecheck": "cf workers types && tsc",
 		"probe:decisions": "node --experimental-strip-types --no-warnings scripts/probe-decisions.ts",
 		"probe:check": "node --experimental-strip-types --no-warnings scripts/probe-decisions.ts --check",
-		"test": "node --experimental-strip-types --no-warnings --test 'tests/**/*.test.ts'",
+		"test": "node --experimental-strip-types --no-warnings --import ./tests/ts-resolve.mjs --test 'tests/**/*.test.ts'",
 		"verify": "node scripts/verify.mjs",
 		"probe:mcp": "tsx scripts/probe-mcp.mjs",
-		"probe:claude-code-run": "tsx scripts/probe-claude-code-run.mjs"
+		"probe:claude-code-run": "tsx scripts/probe-claude-code-run.mjs",
+		"app:create": "node --env-file=.env scripts/create-github-app.mjs",
+		"app:add": "node --experimental-strip-types --no-warnings --env-file=.env scripts/app-add.ts",
+		"app:set": "node --experimental-strip-types --no-warnings --env-file=.env scripts/app-set.ts",
+		"db:generate": "drizzle-kit generate",
+		"db:migrate:local": "cf d1 migrations apply b656a52d-62d7-4a49-aba3-47e2c8df6b97 --local",
+		"db:migrate:remote": "cf d1 migrations apply b656a52d-62d7-4a49-aba3-47e2c8df6b97"
 	},
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "beta",
 		"cf": "^1.0.0-beta.18",
+		"drizzle-kit": "0.31.11",
 		"fast-check": "^4.10.3",
 		"typescript": "^7.0.2",
 		"vite": "^8.3.0"
@@ -44,6 +51,7 @@
 		"chat-state-cloudflare-do": "^0.2.0",
 		"croner": "^9.1.0",
 		"cronstrue": "2.50.0",
+		"drizzle-orm": "0.45.4",
 		"hono": "^4.13.18",
 		"jose": "5.9.6",
 		"just-bash": "^3.6.0"

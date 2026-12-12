@@ -14,8 +14,8 @@ import { createRegistry, Harness, MemoryStorage } from '@earendil-works/pi-durab
 import { loadQuickJSWasm, RemoteCodemodeSandbox, serveCodemodeRemote } from '@earendil-works/pi-codemode'
 import { codemodeExtension, SCRIPT_LIMITS } from '../src/codemode.ts'
 import { branchTools } from '../src/branch-tools.ts'
-import { BRANCH_TOOL_NAMES, GITHUB_WRITE_TOOL_NAMES } from '../src/github-contract.ts'
-import { githubTools, WRITE_REFUSED_TEXT } from '../src/github-tools.ts'
+import { BRANCH_TOOL_NAMES, GITHUB_WRITE_TOOL_NAMES } from '../src/github/contract.ts'
+import { githubTools, WRITE_REFUSED_TEXT } from '../src/github/tools.ts'
 import { answerMcpRequest, CLAUDE_CODE_TOOL_WRITE_TOOLS, mcpTools, newTaskToken, servedTools, taskTokenKey, verifiedThreadIdOfTaskToken } from '../src/mcp-tools.ts'
 import { RUN_CODE_REFUSED_TEXT } from '../src/sandbox-tools.ts'
 import { createWebTools } from '../src/web-tools.ts'
@@ -55,8 +55,10 @@ const fakeRepoWorkspace = { fs: { grep: async () => grepMatches } }
 
 const currentRunId = async () => 'run-1'
 const callStore = new Map()
+const bennyLogin = () => 'bobby-sb[bot]'
 const github = githubTools({
     octokit: async () => fakeOctokit,
+    bennyLogin,
     allowedRepos: async () => ['acme/widgets'],
     thread: async () => ({ owner: 'acme', repo: 'widgets', number: 1 }),
     runMayWrite: async () => true,
@@ -68,7 +70,7 @@ const github = githubTools({
     currentRunId,
     markPrReady: async () => {},
 })
-const web = createWebTools({ apiKey: undefined, secrets: [], currentRunId })
+const web = createWebTools({ apiKey: () => undefined, secrets: () => [], currentRunId })
 const repoFiles = workspaceTools(fakeRepoWorkspace, { currentRunId })
 const readExtensions = [repoFiles, github.read, web.extension]
 const readTools = readExtensions.flatMap((extension) => extension.tools ?? [])
@@ -344,6 +346,7 @@ const countRunWrite = (kind) => {
 let threadWork = null
 const writeAccess = {
     octokit: async () => fakeWriteOctokit,
+    bennyLogin,
     thread: async () => ({ owner: 'acme', repo: 'widgets', type: 'issue', number: 1 }),
     runMayWrite: async () => runMayWriteNow,
     countRunWrite,
