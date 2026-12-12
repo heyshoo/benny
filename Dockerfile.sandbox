@@ -5,8 +5,10 @@ FROM node:24-trixie-slim
 # `@cloudflare/sandbox`'s `Files` class runs this helper inside the container.
 COPY --from=docker.io/cloudflare/sandbox:1.0.3 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
 
+# python3, make and g++ let node-gyp compile native modules (better-sqlite3 and the like) when no
+# prebuilt binary downloads; curl and unzip serve install scripts such as bun's and deno's.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates procps \
+    && apt-get install -y --no-install-recommends git ca-certificates procps python3 make g++ curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Pinned: every sandbox run installs with this exact pnpm.
