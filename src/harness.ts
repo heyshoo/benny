@@ -16,7 +16,8 @@ import { log } from "./log";
 import { createAssistantModels, defaultModel, modelsInUse } from "./models";
 import { PiRun } from "./pi-run";
 
-// Builds the harness a `PiAgent` runs its thread on, chosen by `HARNESS`. For `pi`: the pi-durable
+// Builds the harness a `PiAgent` runs its thread on, chosen by `HARNESS` or by `harnessKind` when the
+// App that owns the thread names one. For `pi`: the pi-durable
 // harness, its models, the turn limit of one run, and the context size above which a long thread
 // is summarised (compaction). For `claude-code`: `ClaudeCodeRun` over the `AGENT_SERVICE` binding.
 
@@ -59,35 +60,43 @@ const compactionLog = defineExtension({
     ],
 });
 
-const createAssistantHarness = (env: Env) => {
+const createAssistantHarness = (env: Env, openCodeApiKey: () => string | undefined) => {
     const registry: Registry = createRegistry();
     registry.install(compactionLog);
     const harness = new PiHarness({
         harness: ({ storage, context, onWake }) => {
             const models = createAssistantModels(
-                env.OPENCODE_API_KEY,
+                openCodeApiKey,
                 env.MODEL_CALLS_ENABLED === "true",
             );
 
             return PiDurableHarness.open(storage, { models, registry, onWake, settings: { compaction: compactionSettings } }, context);
         },
-        // Most tool rounds one run takes, so a run cannot loop forever (requirement 28).
-        defaults: { model: defaultModel, thinkingLevel: "max", maxTurns: 50 },
+        // Most tool rounds one run takes, so a run cannot loop forever (requirement 28). The turn
+        // budget in `run-guards.ts` asks for an answer before it: wrap up at step 980, tools off at 995.
+        defaults: { model: defaultModel, thinkingLevel: "max", maxTurns: 1000 },
     });
 
     return { harness, registry };
 };
 
-/** The values `HARNESS` may hold; the binding in `cloudflare.config.ts` defaults to `pi`. */
+/** The values `HARNESS` may hold; the binding in `cloudflare.config.ts` defaults to `pi`. A
+ * non-original App always runs on `pi`, through `harnessKind` (`docs/multi-app/plan.md`, A13). */
 const HARNESS_KINDS = ['pi', 'claude-code'] as const
 type HarnessKind = typeof HARNESS_KINDS[number]
 
 /**
- * The thread's harness from `HARNESS`, and the registry Benny's tools are installed on (pi-durable
- * extensions, whatever the harness). Any value but `pi` or `claude-code` is a config error, so the
- * object fails at construction instead of running on a harness nobody chose.
+ * The thread's harness, and the registry Benny's tools are installed on (pi-durable extensions,
+ * whatever the harness). `harnessKind` wins over `HARNESS`: `PiAgent` passes `pi` for an App that
+ * is not the original one. Without it, `HARNESS` decides. Any value but `pi` or `claude-code` is a
+ * config error, so the object fails at construction instead of running on a harness nobody chose.
+ * The returned `kind` is the harness the thread runs on, which `PiAgent` compares a request's pick to.
  */
-export const createHarness = (env: Env, { lifecycle, isSandboxTool, newTaskToken, agentName, store, workspace }: {
+export const createHarness = (env: Env, { harnessKind, openCodeApiKey, lifecycle, isSandboxTool, newTaskToken, agentName, store, workspace }: {
+    /** The harness this thread must run on, whatever `HARNESS` says. */
+    harnessKind?: HarnessKind
+    /** The OpenCode Go key the models read at each call, so an App spends on its own. */
+    openCodeApiKey: () => string | undefined
     lifecycle: Agent<Env>['lifecycle']
     /** Whether a tool is one of the sandbox tools, whose results the footnote counts. */
     isSandboxTool: (toolName: string) => boolean
@@ -103,9 +112,9 @@ export const createHarness = (env: Env, { lifecycle, isSandboxTool, newTaskToken
     store: SyncKvStorage
     /** The code a `claude-code` task starts from. */
     workspace: () => Promise<AgentWorkspace>
-}): { harness: Harness; registry: Registry } => {
+}): { harness: Harness; registry: Registry; kind: HarnessKind } => {
     // The cast: the generated type is the config's own literal (`'pi'`), and a deployment may set another.
-    const kind = (env.HARNESS as string | undefined) ?? 'pi'
+    const kind = harnessKind ?? ((env.HARNESS as string | undefined) ?? 'pi')
     if (!(HARNESS_KINDS as readonly string[]).includes(kind)) {
         throw new Error(`HARNESS is '${kind}': it must be one of ${HARNESS_KINDS.join(', ')}`)
     }
@@ -126,9 +135,9 @@ export const createHarness = (env: Env, { lifecycle, isSandboxTool, newTaskToken
             mcpUrl: new URL('/mcp', publicBaseUrl).toString(),
         })
         // Benny's tools still install on a registry: `/mcp` serves the same registrations pi runs.
-        return { harness, registry: createRegistry() }
+        return { harness, registry: createRegistry(), kind: 'claude-code' }
     }
-    const { harness, registry } = createAssistantHarness(env)
+    const { harness, registry } = createAssistantHarness(env, openCodeApiKey)
     lifecycle.use(harness)
-    return { harness: new PiRun(harness, registry, isSandboxTool), registry }
+    return { harness: new PiRun(harness, registry, isSandboxTool), registry, kind: 'pi' }
 }

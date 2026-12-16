@@ -2,13 +2,14 @@ import { Agent } from "agents";
 import { Workspace, getWorkspace, type WorkspaceStub } from "@cloudflare/computer";
 import { WorkerShellBackend } from "@cloudflare/computer/backends/worker-shell";
 import { createGitClient } from "@cloudflare/computer/git";
-import { ConversationBusy, defineExtension, hook, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { ConversationBusy, defineExtension, GenerationTask, hook, LiveDoc, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 import { codemodeExtension, scriptSandbox } from './codemode'
 import { codemodeLimitHooks, type CodemodeCallKind } from './codemode-limits'
 import { createHarness } from './harness'
 import type { Harness, RunUsage } from './harness-contract'
 import { log, type LogIds } from './log'
-import type { AgentWorkspace, ToolTaskAccess } from './claude-code-run'
+import { budgetRequest, LoopGuard, piRunBudget, TOOLS_OFF_TEXT, toolsAreOff, type PiRunBudget } from './run-guards'
+import { CLAUDE_CODE_DEFAULT_MODEL, type AgentWorkspace, type ToolTaskAccess } from './claude-code-run'
 import { claudeCodeTool, claudeCodeToolBindings } from './claude-code-tool'
 import { answerMcpRequest, mcpTools, newTaskToken, servedTools, taskTokenKey, toolAccessFor, TASK_TOKEN_KEY_PREFIX, unknownTaskReply, type McpReply, type McpRequest, type McpTools, type McpTask } from './mcp-tools'
 import { Benny } from "./pi-prompts";
@@ -17,18 +18,11 @@ import { BENNY_GIT_IDENTITY, repoObjectName, type RepoDO } from "./repo-do";
 import { sandboxClient } from "./sandbox-client";
 import type { SandboxClient } from "./sandbox-contract";
 import { sandboxTools } from "./sandbox-tools";
-import {
-    postStatus,
-    reportFailure,
-    reportFollowerEnded,
-    reportFollowerJoined,
-    reportPaused,
-    reportReply,
-    reportStopped,
-    setPaused,
-    updateStatus,
-} from "./request-reporter";
-import { github } from './bot'
+import { requestReporter } from "./request-reporter";
+import { appBot } from './bot'
+import { appIdOfObjectName, appSetting, originalAppId, objectNameFor, requireApp, type GitHubApp } from './github/apps'
+import { modelsToPickText, type HarnessKind, type ModelChoice } from './model-choice'
+import { defaultModel } from './models'
 import type { BranchDO } from './branch-do'
 import { branchTools } from './branch-tools'
 import { branchObjectName, lowerRepoName, RUN_WRITE_LIMITS, type BranchCopy, type RunWriteCounts, type RunWriteKind, type ThreadWork } from './github/contract'
@@ -97,6 +91,8 @@ export type BennyRequest = {
     requester: string
     /** Set when a cron's firing is the request: its end is noted on the cron (`docs/crons/plan.md`). */
     cronId?: string
+    /** The model the request's comment picked (`src/model-choice.ts`), when it named one. */
+    modelChoice?: ModelChoice
 }
 
 /**
@@ -159,6 +155,9 @@ const PUBLIC_REPOS_KEY = 'publicRepos'
  * branch, moved on when its edits are written in. Missing while the sandbox holds the default branch.
  */
 const SANDBOX_BRANCH_REV_KEY = 'sandboxBranchRev'
+// Set when this thread's sandbox was reached since its last shutdown; a run that never reached it
+// skips the shutdown call, which would only wake the SandboxDO.
+const SANDBOX_REACHED_KEY = 'sandboxReached'
 /** The run's GitHub writes, by kind (plan 4.4), in `ctx.storage.kv` so an eviction keeps them. */
 const RUN_WRITES_KEY = 'githubWritesThisRun'
 /** The issue's cron (`crons.ts`); ChatStateDO keeps a copy of it. */
@@ -178,13 +177,23 @@ const NO_CODEMODE_CALLS: CodemodeRunCalls = { scripts: 0, nestedCalls: 0 }
  */
 type RunToolAccess = { runId: string; mayWrite: boolean; canRunCode: boolean }
 const RUN_TOOL_ACCESS_KEY = 'runToolAccess'
-/** How often `checkPendingRequests` edits the status comments and checks the 30-minute limit (requirement 31). */
+/** The model the thread's runs use; absent means the harness's own default (`#currentModel`). */
+const THREAD_MODEL_KEY = 'threadModel'
+/**
+ * The turn budget of the current pi run (`run-guards.ts`): its clock and the notes it was given, in
+ * `ctx.storage.kv` so an eviction keeps them: every later request must carry each note at the same
+ * place, or the prompt cache is lost. Named by the bot's run and the pi run, so a new pi run (a late
+ * follower's, or a summary) starts with none and nothing has to clear them.
+ */
+const PI_RUN_BUDGET_KEY = 'budgetThisPiRun'
+/** How often `checkPendingRequests` edits the status comments and checks the 4-hour limit (requirement 31). */
 const CHECK_INTERVAL_SECONDS = 60
-/** A run this long pauses and waits for a go-ahead (requirement 33). */
-const RUN_LIMIT_MS = 30 * 60 * 1000
+/** A run this long pauses and waits for a go-ahead (requirement 33). The turn budget turns tools off 237 minutes into a pi run, so the run's first pi run answers before this; a late follower's pi run has its own clock. */
+const RUN_LIMIT_MS = 4 * 60 * 60 * 1000
 /** Asked of a run that used every tool step of its limit, so the reader still gets what it found. */
-const SUMMARY_PROMPT = 'You reached the limit of tool steps for this request. Do not call any tools. ' +
-    'Reply now with what you found so far, and say what is still left to check.'
+const SUMMARY_PROMPT = '[System note, not from the user] Do not call any tools. Reply now with what you found so far, ' +
+    'and say what is still left to check. This applies to the current request only. ' +
+    'Do not mention steps, limits or budgets to the user; if the work is unfinished, say so and offer to continue.'
 
 /** A pending request's run id; a record written before runs had ids belongs to a run of its own. */
 const pendingRunId = (request: PendingRequest): string => request.runId ?? request.requestMessageId
@@ -208,8 +217,11 @@ const reportSafely = async (operationId: string, request: PendingRequest, report
 }
 
 export class PiAgent extends Agent<Env> {
-    // The harness that runs the model for this thread (`harness-contract.ts`), chosen by `HARNESS`.
+    // The harness that runs the model for this thread (`harness-contract.ts`), chosen by `HARNESS`,
+    // or `pi` for an App that is not the original one, and its kind, which a request's model pick
+    // must match (`src/model-choice.ts`).
     #harness: Harness;
+    #harnessKind: HarnessKind;
     // The sandbox tools: a run that may not run code is not offered them (requirement 37).
     #sandboxTools: readonly ToolRegistration[]
     // The GitHub write tools and the branch tools the model may call, which `#configureToolAccess` hides unless
@@ -217,6 +229,8 @@ export class PiAgent extends Agent<Env> {
     #githubWriteTools: readonly ToolRegistration[]
     // The `claude_code` tool when it is on (`claudeCodeToolBindings`): hidden like the sandbox tools.
     #claudeCodeTools: readonly ToolRegistration[] = []
+    // The cron tools: installed only for the original App, whose crons post as that App (`crons.ts`).
+    #cronTools: readonly ToolRegistration[] = []
     // The names of `#sandboxTools`, for the footnote's sandbox counts (`Harness.usageSince`).
     #sandboxToolNames: ReadonlySet<string>
     // The RepoDO name from `useRepo`, kept here and in storage for after a restart.
@@ -243,6 +257,19 @@ export class PiAgent extends Agent<Env> {
     // request also resets the run's code mode counts, which can only allow more scripts, up to one
     // more set of caps.
     #runId: string | undefined
+    // The pi run's model calls in a row (`run-guards.ts`). Kept in memory: an eviction mid-run only
+    // starts the count again, which allows a few more repeats and never blocks a call wrongly.
+    #loopGuard = new LoopGuard()
+    // The App this thread belongs to, from the App id in this object's own name (a name without a
+    // prefix is the original App), and its reporter.
+    #appBot = () => appBot(appIdOfObjectName(this.ctx.id.name))
+    #reporter = async () => requestReporter(await this.#appBot())
+    // The App itself, which the constructor loads before any event (see `#loadedApp`). Everything
+    // that reads an App's settings reads it lazily, inside a getter, never during construction.
+    #app: GitHubApp | undefined
+    // Whether this thread belongs to the original App. Any other App runs on pi only: no Claude Code
+    // tool, no cron tools, no task tokens (`docs/multi-app/plan.md`, A13).
+    #isOriginalApp: boolean
 
     // This thread's own store. It holds ONLY the files a PR changes (at /repo/...), never the whole
     // repo: the whole default branch lives in the shared RepoDO. Empty on issue threads.
@@ -271,8 +298,19 @@ export class PiAgent extends Agent<Env> {
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
 
+        // Read from the object's own name: `objectNameFor` built it, so the App id in front is this
+        // thread's App, and a name without one is the original App. The full App loads before any
+        // event runs, so a getter below finds it.
+        const appId = appIdOfObjectName(this.ctx.id.name)
+        this.#isOriginalApp = appId === originalAppId()
+        this.ctx.blockConcurrencyWhile(async () => { this.#app = await requireApp(appId) })
+
         const created = createHarness(this.env, {
             lifecycle: this.lifecycle,
+            // A non-original App runs on pi only, whatever `HARNESS` says (plan.md, A13).
+            harnessKind: this.#isOriginalApp ? undefined : 'pi',
+            // Read at each model call, so an App with its own key spends on it.
+            openCodeApiKey: () => this.#app ? appSetting(this.#app, 'OPENCODE_API_KEY') : this.env.OPENCODE_API_KEY,
             isSandboxTool: (toolName) => this.#sandboxToolNames.has(toolName),
             newTaskToken: () => this.#newTaskToken(),
             agentName: this.ctx.id.toString(),
@@ -280,6 +318,7 @@ export class PiAgent extends Agent<Env> {
             workspace: () => this.#agentWorkspace(),
         });
         this.#harness = created.harness;
+        this.#harnessKind = created.kind;
         const registry = created.registry;
 
         // A missing binding or any value but `'true'` means off: exactly today's behaviour without a code deploy.
@@ -295,7 +334,7 @@ export class PiAgent extends Agent<Env> {
         // With code mode on, the 8 read tools are offered to scripts only (`callers: ['tools']`): the
         // model reads through `codemode`, and `#configureToolAccess` cannot offer them again.
         const readToolCallers = this.#codeModeEnabled ? (['tools'] as const) : undefined
-        const repoFiles = workspaceTools(getWorkspace(async () => repoNamespace.getByName(await this.#repoName())), { currentRunId, callers: readToolCallers })
+        const repoFiles = workspaceTools({ open: () => getWorkspace(async () => repoNamespace.getByName(await this.#repoName())) }, { currentRunId, callers: readToolCallers })
         registry.install(repoFiles)
         // Two tool sets, same /repo/... paths, two different stores:
         //   read, ls, find, grep          → the shared RepoDO: the whole default branch.
@@ -341,8 +380,9 @@ export class PiAgent extends Agent<Env> {
         this.#sandboxTools = sandboxExtension.tools ?? []
         this.#sandboxToolNames = new Set(this.#sandboxTools.map((tool) => tool.name))
         // Claude Code as a tool of pi (issue #61, T7), in the thread's agent container: off unless
-        // `CLAUDE_CODE_TOOL_ENABLED` is `'true'` and `AGENT_SERVICE` is bound. Same gate as the sandbox.
-        const claudeCodeBindings = claudeCodeToolBindings(this.env)
+        // `CLAUDE_CODE_TOOL_ENABLED` is `'true'` and `AGENT_SERVICE` is bound, and never for an App
+        // that is not the original one, which runs on pi only.
+        const claudeCodeBindings = this.#isOriginalApp ? claudeCodeToolBindings(this.env) : undefined
         if (claudeCodeBindings) {
             const claudeCodeExtension = claudeCodeTool({
                 ...claudeCodeBindings,
@@ -357,11 +397,15 @@ export class PiAgent extends Agent<Env> {
             this.#claudeCodeTools = claudeCodeExtension.tools ?? []
         }
         // The web tools keep the links this run may read (requirement 52). Exa runs the lookups in
-        // the Worker, so the model sees results and never the API key.
+        // the Worker, so the model sees results and never the API key. The key and the secrets are
+        // read at each call: an App with its own key spends on it, and its own values are hidden.
         this.#webTools = createWebTools({
-            apiKey: this.env.EXA_API_KEY,
-            secrets: [this.env.EXA_API_KEY, this.env.OPENCODE_API_KEY, this.env.GITHUB_PRIVATE_KEY, this.env.GITHUB_WEBHOOK_SECRET, this.env.OPENROUTER_KEY]
-                .filter((secret): secret is string => Boolean(secret)),
+            apiKey: () => this.#app ? appSetting(this.#app, 'EXA_API_KEY') : this.env.EXA_API_KEY,
+            secrets: () => [
+                this.env.EXA_API_KEY, this.env.OPENCODE_API_KEY, this.env.GITHUB_PRIVATE_KEY, this.env.GITHUB_WEBHOOK_SECRET, this.env.OPENROUTER_KEY,
+                // The App's own credentials and settings must not leave the Worker either.
+                ...(this.#app ? [this.#app.privateKey, this.#app.webhookSecret, ...Object.values(this.#app.settings)] : []),
+            ].filter((secret): secret is string => Boolean(secret)),
             currentRunId,
         })
         registry.install(this.#webTools.extension)
@@ -390,6 +434,7 @@ export class PiAgent extends Agent<Env> {
             callStore: this.ctx.storage.kv,
             codeModeEnabled: this.#codeModeEnabled,
             currentRunId,
+            bennyLogin: () => `${this.#app!.slug}[bot]`,
             markPrReady: async (number) => this.#markWaiting(number, (await currentRunId()) ?? 'unknown', 'pr ready'),
         })
         registry.install(github_.read)
@@ -407,6 +452,7 @@ export class PiAgent extends Agent<Env> {
             branchCopy: (branch) => this.#branchCopy(branch),
             runMayWrite: () => this.#runMayWrite(),
             countRunWrite: (kind) => this.#countRunWrite(kind),
+            bennyLogin: () => `${this.#app!.slug}[bot]`,
             sandbox: () => this.#sandbox(),
             switchSandboxToBranch: async () => {
                 const runId = (await this.#currentRunId()) ?? 'unknown'
@@ -418,11 +464,12 @@ export class PiAgent extends Agent<Env> {
             currentRunId,
         })
         registry.install(branch_.extension)
-        const branchFiles = workspaceTools(getWorkspace(async () => {
+        // Each call reads the work branch again: a thread that starts a new branch gets the new copy.
+        const branchFiles = workspaceTools({ open: () => getWorkspace(async () => {
             const work = this.ctx.storage.kv.get<ThreadWork>(THREAD_WORK_KEY)
             if (!work) throw new Error('No work branch is open: call branch_start first')
             return this.#branchStub(work.branch)
-        }), {
+        }) }, {
             name: 'branch-files',
             toolPrefix: 'branch_',
             describe: (description) => 'Work branch version: reads and changes the work branch at the same /repo/... paths, after branch_start. ' + description,
@@ -431,16 +478,82 @@ export class PiAgent extends Agent<Env> {
             writeAccess: { mayWrite: () => this.#runMayWrite(), refusedText: WRITE_REFUSED_TEXT },
         })
         registry.install(branchFiles)
-        // `set_cron` and `remove_cron`: write tools, gated like the GitHub writes.
-        const crons = cronTools({
-            runMayWrite: () => this.#runMayWrite(),
-            setCron: (input) => this.#setCron(input),
-            removeCron: () => this.#removeCron(),
-            currentRunId,
-        })
-        registry.install(crons)
+        // `set_cron` and `remove_cron`: write tools, gated like the GitHub writes. Crons post as the
+        // original App (`crons.ts`), so only it gets the tools; any other App has none.
+        if (this.#isOriginalApp) {
+            const crons = cronTools({
+                runMayWrite: () => this.#runMayWrite(),
+                setCron: (input) => this.#setCron(input),
+                removeCron: () => this.#removeCron(),
+                currentRunId,
+            })
+            registry.install(crons)
+            this.#cronTools = crons.tools ?? []
+        }
         const offeredToModel = (tool: ToolRegistration) => !tool.callers || tool.callers.includes('model')
-        this.#githubWriteTools = [...github_.writeTools, ...branch_.tools, ...(branchFiles.tools ?? []).filter(offeredToModel), ...(crons.tools ?? [])]
+        this.#githubWriteTools = [...github_.writeTools, ...branch_.tools, ...(branchFiles.tools ?? []).filter(offeredToModel), ...this.#cronTools]
+        // The run guards (`run-guards.ts`): the turn budget's notes before each model request, and
+        // before each tool call the tools-off block and the loop guard. Installed before code mode's
+        // caps, so a call refused because tools are off is not counted against a script.
+        registry.install(defineExtension({
+            name: 'run-guards',
+            hooks: [
+                hook(GenerationTask, {
+                    beforeRequest: async ({ messages }, api, context) => {
+                        const runId = await this.#currentRunId()
+                        if (runId === undefined) return undefined
+                        // `turns` counts the pi run's tool rounds so far, and a model request that
+                        // comes back with tool calls starts one, so this request is the pi run's next
+                        // step. A retried request keeps its step.
+                        const live = await api.snapshot(LiveDoc, api.conversationId, context)
+                        const step = (live?.run?.taskId === api.taskId ? live.run.turns : 0) + 1
+                        // The pi run is named by its first entry, which stays as its generations hand
+                        // over; a late follower's input starts a new one. The bot submits no `continue`,
+                        // so `first` is always set; the task id is a fallback that keeps it a string.
+                        const firstEntry = live?.run?.first
+                        const piRun = firstEntry !== undefined ? `entry:${firstEntry}` : `task:${api.taskId}`
+                        const now = Date.now()
+                        const { budget, started } = piRunBudget(this.ctx.storage.kv.get<PiRunBudget>(PI_RUN_BUDGET_KEY), runId, piRun, now)
+                        // A new pi run's first call repeats nothing, also when it is the same bot run.
+                        if (started) this.#loopGuard.reset()
+                        const elapsedMs = now - budget.startedAt
+                        const decision = budgetRequest({ messages, notes: budget.notes, step, elapsedMs, now })
+                        // Stored on a new pi run too, so `beforeTool` reads this pi run's clock.
+                        if (started || decision.notesChanged) {
+                            this.ctx.storage.kv.put<PiRunBudget>(PI_RUN_BUDGET_KEY, { ...budget, notes: decision.notes })
+                        }
+                        if (started) log('run budget started', { runId, piRun, step })
+                        if (decision.added) {
+                            log('run budget note', { runId, piRun, stage: decision.added.stage, step, elapsedMs })
+                        } else if (decision.notesChanged && !started) {
+                            log('run budget notes moved', { runId, piRun, step, reason: 'note anchor compacted away' })
+                        }
+                        return { messages: decision.messages }
+                    },
+                }),
+                hook(ToolTask, {
+                    beforeTool: async (call) => {
+                        // Every tool call follows a model request of its pi run, which stored that
+                        // pi run's budget, so the stored one is current while the bot's run is.
+                        const runId = await this.#currentRunId()
+                        const stored = this.ctx.storage.kv.get<PiRunBudget>(PI_RUN_BUDGET_KEY)
+                        const budget = runId !== undefined && stored?.runId === runId ? stored : undefined
+                        const elapsedMs = budget ? Date.now() - budget.startedAt : 0
+                        if (budget && toolsAreOff(budget.notes, elapsedMs)) {
+                            log('tool blocked by run guard', { guard: 'tools-off', name: call.name, callId: call.id, nested: call.parent !== undefined, runId, piRun: budget.piRun, elapsedMs })
+                            return { block: TOOLS_OFF_TEXT }
+                        }
+                        // Only the model's own calls: a script's calls are capped by code mode's limits,
+                        // and counting them here would reset the count between two identical scripts.
+                        if (call.parent) return undefined
+                        const loopBlock = this.#loopGuard.check(call.id, call.name, call.arguments)
+                        if (loopBlock === undefined) return undefined
+                        log('tool blocked by run guard', { guard: 'loop', name: call.name, callId: call.id, runId })
+                        return { block: loopBlock }
+                    },
+                }),
+            ],
+        }))
         // Code mode (requirement 16): the `codemode` tool next to the direct ones, and the caps on the
         // scripts one run may make and the nested calls they make. Nothing here runs when the flag is off.
         if (this.#codeModeEnabled) {
@@ -477,6 +590,8 @@ export class PiAgent extends Agent<Env> {
      * only live ones.
      */
     async #newTaskToken(writeTools?: readonly string[]): Promise<{ token: string; access: ToolTaskAccess }> {
+        // Claude Code is the harness a task token serves, and only the original App runs it.
+        if (!this.#isOriginalApp) throw new Error('Claude Code is not available to this GitHub App')
         const runId = await this.#currentRunId()
         const access = this.ctx.storage.kv.get<RunToolAccess>(RUN_TOOL_ACCESS_KEY)
         if (!runId || !access || access.runId !== runId) throw new Error('No run is working: a tool task belongs to a run')
@@ -558,7 +673,7 @@ export class PiAgent extends Agent<Env> {
     async #octokit() {
         const installationId = this.ctx.storage.kv.get<number>(INSTALLATION_ID_KEY)
         if (installationId === undefined) throw new Error('No GitHub App installation is known for this thread yet')
-        return github.octokitFor(installationId)
+        return (await this.#appBot()).github.octokitFor(installationId)
     }
 
     /**
@@ -571,7 +686,9 @@ export class PiAgent extends Agent<Env> {
         const name = lowerRepoName(owner, repo)
         const cached = this.#repoOctokits.get(name)
         if (cached) return cached
-        const client = (await this.#octokit()).apps.getRepoInstallation({ owner, repo }).then(({ data }) => github.octokitFor(data.id))
+        const threadAppBot = await this.#appBot()
+        const client = (await this.#octokit()).apps.getRepoInstallation({ owner, repo })
+            .then(({ data }) => threadAppBot.github.octokitFor(data.id))
         this.#repoOctokits.set(name, client)
         // A failed lookup leaves no client behind, so the next call tries again.
         client.catch(() => this.#repoOctokits.delete(name))
@@ -579,21 +696,22 @@ export class PiAgent extends Agent<Env> {
     }
 
     /** This thread's repo, kind and number, from the thread id the latest request stored. */
-    #thread(): { owner: string; repo: string; type: 'issue' | 'pr'; number: number } {
+    async #thread(): Promise<{ owner: string; repo: string; type: 'issue' | 'pr'; number: number }> {
         const threadId = this.ctx.storage.kv.get<string>(THREAD_ID_KEY)
         if (!threadId) throw new Error('This thread has no request yet')
-        const { owner, repo, prNumber, type } = github.decodeThreadId(threadId)
+        const { owner, repo, prNumber, type } = (await this.#appBot()).github.decodeThreadId(threadId)
         return { owner, repo, type: type === 'pr' ? 'pr' : 'issue', number: prNumber }
     }
 
-    /** The `BranchDO` of one of this thread repo's work branches. */
-    #branchStub(branch: string): DurableObjectStub<BranchDO> {
-        const { owner, repo } = this.#thread()
-        return (this.env.BRANCH as unknown as DurableObjectNamespace<BranchDO>).getByName(branchObjectName(owner, repo, branch))
+    /** The `BranchDO` of one of this thread repo's work branches, named for this thread's App. */
+    async #branchStub(branch: string): Promise<DurableObjectStub<BranchDO>> {
+        const { owner, repo } = await this.#thread()
+        const name = objectNameFor(await this.#loadedApp(), branchObjectName(owner, repo, branch))
+        return (this.env.BRANCH as unknown as DurableObjectNamespace<BranchDO>).getByName(name)
     }
 
     async #branchCopy(branch: string): Promise<BranchCopy> {
-        return this.#branchStub(branch) as unknown as BranchCopy
+        return await this.#branchStub(branch) as unknown as BranchCopy
     }
 
     /**
@@ -637,8 +755,8 @@ export class PiAgent extends Agent<Env> {
 
     /** Puts the waiting mark on issue or PR `number` of the thread's repo; it never throws. */
     async #markWaiting(number: number, runId: string, reason: string): Promise<void> {
-        const { owner, repo } = this.#thread()
-        await setInputRequired(() => this.#octokit(), { owner, repo, number }, { runId, reason })
+        const { owner, repo } = await this.#thread()
+        await setInputRequired(await this.#appBot(), () => this.#octokit(), { owner, repo, number }, { runId, reason })
     }
 
     /** Adds one GitHub write of `kind` to the run's count and returns the new total (plan 4.4). */
@@ -665,7 +783,7 @@ export class PiAgent extends Agent<Env> {
      * failing), else takes it off (requirement 22). It never throws.
      */
     async #updateScheduledMark(cron: CronRecord, logIds: LogIds, scheduled = cron.status === 'active' || cron.status === 'failing'): Promise<void> {
-        const { owner, repo, prNumber } = github.decodeThreadId(cron.threadId)
+        const { owner, repo, prNumber } = (await this.#appBot()).github.decodeThreadId(cron.threadId)
         await updateScheduledMark(() => this.#octokit(), { owner, repo, number: prNumber }, scheduled, { ...logIds, cronId: cron.id })
     }
 
@@ -678,7 +796,7 @@ export class PiAgent extends Agent<Env> {
 
     /** `set_cron`: sets or replaces the issue's cron. A throw goes back to the model as the reason. */
     async #setCron(input: CronInput): Promise<string> {
-        const thread = this.#thread()
+        const thread = await this.#thread()
         if (thread.type !== 'issue') throw new Error('a cron lives in an issue, not a PR. Ask the requester to open an issue for it.')
         const expression = input.expression.trim()
         const title = input.title.trim()
@@ -795,7 +913,7 @@ export class PiAgent extends Agent<Env> {
         let requestId: string | undefined
         let statusId: string | undefined
         try {
-            const { owner, repo, number } = this.#thread()
+            const { owner, repo, number } = await this.#thread()
             const octokit = await this.#octokit()
             // A closed issue skips its firings, and reopening it resumes them, with none made up (requirement 4).
             const { data: issue } = await octokit.issues.get({ owner, repo, issue_number: number })
@@ -814,10 +932,10 @@ export class PiAgent extends Agent<Env> {
             // This post is what counts toward a firing limit (`#recordFiring`); the last one says so.
             requestId = await postInIssue(threadId, `⏰ Firing: ${cron.title}${lastFiringNote(cron)}`)
             await this.#recordFiring(cronId, { at: firedAt, outcome: 'running', requestId })
-            statusId = await postStatus(threadId, requestId)
+            statusId = await (await this.#reporter()).postStatus(threadId, requestId)
             const { token } = (await octokit.auth({ type: 'installation' })) as { token: string }
             await checkRepoSize(octokit, owner, repo, requestId)
-            const repoStub = (this.env.REPO as unknown as DurableObjectNamespace<RepoDO>).getByName(repoObjectName(owner, repo))
+            const repoStub = (this.env.REPO as unknown as DurableObjectNamespace<RepoDO>).getByName(objectNameFor(await this.#loadedApp(), repoObjectName(owner, repo)))
             const { commit } = await repoStub.sync({ owner, repo, token, logIds: { requestId } })
             await this.useRepo({ owner, repo })
             const prompt = [
@@ -840,7 +958,7 @@ export class PiAgent extends Agent<Env> {
             const reason = busy ? 'a run was already going in this issue' : error instanceof Error ? error.message : String(error)
             log('cron firing failed', { threadId, cronId, requestId, error: reason })
             if (requestId && statusId) {
-                await reportFailure({ threadId, requestMessageId: requestId, statusId, reason })
+                await (await this.#reporter()).reportFailure({ threadId, requestMessageId: requestId, statusId, reason })
                     .catch((reportError) => log('request report failed', { requestId, error: String(reportError) }))
             }
             await this.#recordFiring(cronId, { at: firedAt, outcome: busy ? 'skipped' : 'failed', requestId, note: reason.slice(0, 200) })
@@ -893,9 +1011,18 @@ export class PiAgent extends Agent<Env> {
         if (!stopped && (record.status === 'ended' || record.status === 'paused')) await this.#updateScheduledMark(record, { requestId: firing.requestId })
     }
 
-    /** This thread's sandbox: one per thread, named by this agent's id (requirement 39). */
+    /**
+     * This thread's sandbox: one per thread, named by this agent's id (requirement 39). Notes that it
+     * was reached, so the run's end stops it only when something may have started it.
+     */
     #sandbox(): SandboxClient {
+        this.ctx.storage.kv.put<boolean>(SANDBOX_REACHED_KEY, true)
         return sandboxClient(this.env, this.ctx.id.toString())
+    }
+
+    /** The App itself. The constructor loaded it before any event, so the fallback is for a failed load. */
+    async #loadedApp(): Promise<GitHubApp> {
+        return this.#app ?? requireApp(appIdOfObjectName(this.ctx.id.name))
     }
 
     /** The RepoDO name saved by `useRepo`, also after the object restarts. */
@@ -909,7 +1036,8 @@ export class PiAgent extends Agent<Env> {
 
     /** Points this thread's tools at the repo's RepoDO. Called before every request. */
     async useRepo({ owner, repo }: { owner: string; repo: string }): Promise<void> {
-        const name = repoObjectName(owner, repo)
+        // Named for this App, so two Apps on one repo keep their repo copies apart.
+        const name = objectNameFor(await this.#loadedApp(), repoObjectName(owner, repo))
         await this.ctx.storage.put('repoName', name)
         this.#repoNameValue = name
     }
@@ -967,7 +1095,21 @@ export class PiAgent extends Agent<Env> {
      * itself. A request that arrives while a run is working joins that run, so its one reply
      * answers every request in it; an idle thread starts a new run for this request.
      */
-    async start({ threadId, requestMessageId, statusId, prompt, commit, prHead, hasWriteAccess, mentionsBenny, installationId, requester, requestText, cronId }: BennyRequest): Promise<void> {
+    async start({ threadId, requestMessageId, statusId, prompt, commit, prHead, hasWriteAccess, mentionsBenny, installationId, requester, requestText, cronId, modelChoice }: BennyRequest): Promise<void> {
+        // The App again, so a key changed with `pnpm app:set` reaches a thread whose object is still
+        // awake (`loadApp` reads D1 at most once a minute). Before the run check below, which must
+        // not have an `await` inside it.
+        this.#app = await requireApp(appIdOfObjectName(this.ctx.id.name))
+        // A harness is fixed when the thread's object starts, so a pick for the other one cannot run
+        // here: the requester hears why, and no run starts.
+        if (modelChoice && modelChoice.harness !== this.#harnessKind) {
+            const harnessName = { pi: 'pi', 'claude-code': 'Claude Code' }
+            await (await this.#reporter()).reportRefusal({
+                threadId, requestMessageId, statusId,
+                text: `\`${modelChoice.word}\` runs on ${harnessName[modelChoice.harness]}, and this thread runs on ${harnessName[this.#harnessKind]}; switching a thread between them is not available yet. ${modelsToPickText(this.#harnessKind)}`,
+            })
+            return
+        }
         // The links this request may read come from the requester's own comment only, and a new run
         // forgets the links and the web budget of the run before it (requirement 52). The id is
         // read and set with no `await` between, so of two starts on an idle object only the first
@@ -987,6 +1129,8 @@ export class PiAgent extends Agent<Env> {
         if (startsRun) this.ctx.storage.kv.put<RunWriteCounts>(RUN_WRITES_KEY, NO_RUN_WRITES)
         // And for the token of each other repo a read names: a new run finds it again.
         if (startsRun) this.#repoOctokits.clear()
+        // And for the loop guard: a new run's first call repeats nothing.
+        if (startsRun) this.#loopGuard.reset()
         // The GitHub tools get a fresh installation token at each call from this id; it is not a
         // secret, and a token would expire mid-thread (batch 5 spike).
         this.ctx.storage.kv.put<number>(INSTALLATION_ID_KEY, installationId)
@@ -1004,10 +1148,21 @@ export class PiAgent extends Agent<Env> {
             // is submitted yet, so a throw here reaches `bot.ts`, which reports the failure.
             // A work branch already holds the PR's files and Benny's commits, so it gets no PR overlay.
             // Read after the PR files are fetched: a branch_start in between must win.
-            const prChanges = await this.#sandboxPrChanges()
-            const hasWorkBranch = this.ctx.storage.kv.get<ThreadWork>(THREAD_WORK_KEY) !== undefined
-            await this.#sandbox().setSources({ prChanges: hasWorkBranch ? null : prChanges, runId })
+            // A harness that never runs sandbox commands skips this, so its requests never wake the SandboxDO.
+            if (this.#harness.usesSandbox) {
+                const prChanges = await this.#sandboxPrChanges()
+                const hasWorkBranch = this.ctx.storage.kv.get<ThreadWork>(THREAD_WORK_KEY) !== undefined
+                await this.#sandbox().setSources({ prChanges: hasWorkBranch ? null : prChanges, runId })
+            }
             await this.#configureToolAccess({ threadId, hasWriteAccess, mentionsBenny, runId })
+            // The model belongs to the thread's next runs, so only a request that starts one switches
+            // it: a run that is working keeps the model it started with.
+            if (modelChoice && startsRun) {
+                await this.#harness.setModel(modelChoice.modelId)
+                this.ctx.storage.kv.put<string>(THREAD_MODEL_KEY, modelChoice.modelId)
+            } else if (modelChoice && modelChoice.modelId !== this.#currentModel()) {
+                log('model change waits for the next run', { threadId, requestId: requestMessageId, runId, model: modelChoice.modelId })
+            }
             // A person's request joins the running run, or leads a run of its own; `joined` says which.
             // A cron's firing never joins: the harness throws `ConversationBusy` while a run works, and `fireCron` skips it.
             submitted = cronId ? { ...(await this.#harness.startRunWhenIdle(prompt)), joined: false } : await this.#harness.submit(prompt)
@@ -1020,7 +1175,7 @@ export class PiAgent extends Agent<Env> {
 
         const pendingRequests = await this.#updatePendingRequests((pendingRequests) => {
             // A follower copies its run leader's clock and transcript base, so the one reply's
-            // footnote and the 30-minute limit count the whole run. Known gap: a follower that
+            // footnote and the 4-hour limit count the whole run. Known gap: a follower that
             // came as the run was answering gets a run of its own, and its footnote then also
             // counts the leader's tokens and time.
             const leaderEntry = joined ? Object.entries(pendingRequests).find(([, request]) => !request.joined) : undefined
@@ -1054,13 +1209,13 @@ export class PiAgent extends Agent<Env> {
         // would turn the status comment into an error while the answer is still coming.
         try {
             // This request is the go-ahead after a pause, so the paused mark goes away.
-            await setPaused(threadId, false)
+            await (await this.#reporter()).setPaused(threadId, false)
             await this.schedule(CHECK_INTERVAL_SECONDS, 'checkPendingRequests', undefined, { idempotent: true })
-            if (joined) await reportFollowerJoined(threadId, requestMessageId, statusId)
+            if (joined) await (await this.#reporter()).reportFollowerJoined(threadId, requestMessageId, statusId)
         } catch (error) {
             log('request start step failed', { threadId, ...requestLogIds(request), operationId, error: String(error) })
         }
-        log('request started', { threadId, ...requestLogIds(request), operationId, joined })
+        log('request started', { threadId, ...requestLogIds(request), operationId, joined, model: this.#currentModel() })
     }
 
     /**
@@ -1101,7 +1256,7 @@ export class PiAgent extends Agent<Env> {
 
     /**
      * The run's timer: every 60 s it shows the elapsed time on each status comment, pauses a run
-     * that reached the 30-minute limit (requirement 33), and waits again for the requests this
+     * that reached the 4-hour limit (requirement 33), and waits again for the requests this
      * object lost on an eviction. Public because `schedule` calls it by name.
      */
     async checkPendingRequests(): Promise<void> {
@@ -1118,8 +1273,8 @@ export class PiAgent extends Agent<Env> {
             // A follower's comment keeps saying it joined; only the leader's shows the time.
             if (request.joined) continue
             if (elapsedMs < RUN_LIMIT_MS) {
-                await reportSafely(operationId, request, () =>
-                    updateStatus(request.threadId, request.requestMessageId, request.statusId, elapsedMs))
+                await reportSafely(operationId, request, async () =>
+                    (await this.#reporter()).updateStatus(request.threadId, request.requestMessageId, request.statusId, elapsedMs))
                 continue
             }
 
@@ -1135,7 +1290,7 @@ export class PiAgent extends Agent<Env> {
             // No id: abort the whole run, so its followers stop with their leader.
             await this.#harness.abort()
             // The paused mark decides the text, and a follower shows the same text.
-            const pausedMarkSet = await reportPaused({
+            const pausedMarkSet = await (await this.#reporter()).reportPaused({
                 threadId: request.threadId,
                 requestMessageId: request.requestMessageId,
                 statusId: request.statusId,
@@ -1144,10 +1299,10 @@ export class PiAgent extends Agent<Env> {
                 return false
             })
             // Without the paused mark no reply continues the work, so nothing waits for a writer.
-            if (pausedMarkSet) await this.#markWaiting(this.#thread().number, pendingRunId(request), 'paused')
+            if (pausedMarkSet) await this.#markWaiting((await this.#thread()).number, pendingRunId(request), 'paused')
             for (const [id, follower] of Object.entries(marked)) {
                 if (id === operationId) continue
-                await reportSafely(id, follower, () => reportFollowerEnded({
+                await reportSafely(id, follower, async () => (await this.#reporter()).reportFollowerEnded({
                     threadId: follower.threadId,
                     requestMessageId: follower.requestMessageId,
                     statusId: follower.statusId,
@@ -1160,9 +1315,9 @@ export class PiAgent extends Agent<Env> {
                 return true
             })
             // Every request of the run is reported, so nothing needs the container again. The
-            // sandbox's own 30-minute alarm is the backstop if this call never arrives. `request`
+            // sandbox's own 4-hour alarm is the backstop if this call never arrives. `request`
             // is this check's own copy, read before those records went, so it still names the run.
-            await this.#shutdownSandbox('paused', pendingRunId(request))
+            await this.#stopRunContainers('paused', pendingRunId(request))
         }
 
         // Keep the timer going only while a request is unfinished. Not idempotent: this check's own
@@ -1208,7 +1363,7 @@ export class PiAgent extends Agent<Env> {
                 : request.endReason === 'stopped' ? 'stopped'
                 : request.endReason === 'paused' ? 'paused'
                 : 'failed'
-            await this.#shutdownSandbox(endWord, pendingRunId(request))
+            await this.#stopRunContainers(endWord, pendingRunId(request))
         }
 
         // The three ids every report of this request needs.
@@ -1228,7 +1383,7 @@ export class PiAgent extends Agent<Env> {
                 ? (await this.#harness.wait(request.leaderOperationId).catch(() => undefined))?.text
                 : undefined
             if (request.joined && leaderAnswer === result.text) {
-                await reportSafely(operationId, request, () => reportFollowerEnded({ ...requestIds, end: { kind: 'answered' } }))
+                await reportSafely(operationId, request, async () => (await this.#reporter()).reportFollowerEnded({ ...requestIds, end: { kind: 'answered' } }))
             } else {
                 const usage: RequestUsage = {
                     ms: Date.now() - request.startedAt,
@@ -1241,10 +1396,11 @@ export class PiAgent extends Agent<Env> {
                 const mayMarkWaiting = runAccess?.runId === pendingRunId(request) && runAccess.canRunCode
                 await reportSafely(operationId, request, async () => {
                     try {
-                        await reportReply({
+                        await (await this.#reporter()).reportReply({
                             ...requestIds,
                             text: result.text ?? 'I could not produce an answer. Please try again.',
                             usage,
+                            model: this.#currentModel(),
                             commit: request.commit,
                             prHead: request.prHead ?? null,
                         })
@@ -1256,47 +1412,47 @@ export class PiAgent extends Agent<Env> {
                                 replyText: result.text,
                                 logIds: requestLogIds(request),
                             })
-                            if (waits) await this.#markWaiting(this.#thread().number, pendingRunId(request), 'reply asks')
+                            if (waits) await this.#markWaiting((await this.#thread()).number, pendingRunId(request), 'reply asks')
                         }
                     } catch (error) {
                         firingOutcome = 'failed'
                         // The status comment still says "working", so the reader must hear that the
                         // reply did not make it.
-                        await reportFailure({ ...requestIds, reason: `could not post the reply: ${String(error)}` })
+                        await (await this.#reporter()).reportFailure({ ...requestIds, reason: `could not post the reply: ${String(error)}` })
                     }
                 })
             }
         } else if (request.endReason === 'paused') {
-            // A firing that hits the 30-minute limit fails, so a cron that always times out pauses.
+            // A firing that hits the 4-hour limit fails, so a cron that always times out pauses.
             firingOutcome = 'failed'
             // `checkPendingRequests` reports a pause, the run's leader and its followers together.
         } else if (request.endReason === 'stopped') {
             firingOutcome = 'stopped'
             if (request.joined) {
-                await reportSafely(operationId, request, () => reportFollowerEnded({ ...requestIds, end: { kind: 'stopped' } }))
+                await reportSafely(operationId, request, async () => (await this.#reporter()).reportFollowerEnded({ ...requestIds, end: { kind: 'stopped' } }))
             } else {
-                await reportSafely(operationId, request, () => reportStopped(requestIds))
+                await reportSafely(operationId, request, async () => (await this.#reporter()).reportStopped(requestIds))
             }
         } else if (result.reason === 'turn_limit' && request.joined) {
             // The run's leader asked for a summary answer, so this request's reply is still coming.
-            await reportSafely(operationId, request, () => reportFollowerEnded({ ...requestIds, end: { kind: 'joined' } }))
+            await reportSafely(operationId, request, async () => (await this.#reporter()).reportFollowerEnded({ ...requestIds, end: { kind: 'joined' } }))
         } else if (result.reason === 'turn_limit' && !request.isSummary) {
             // A run that used every tool step still owes an answer: ask for one from what it found.
             // Only a summary that runs out of steps too reports the limit as a failure.
             if (!(await this.#summarise(request))) {
                 firingOutcome = 'failed'
-                await reportSafely(operationId, request, () => reportFailure({ ...requestIds, reason: 'turn_limit' }))
+                await reportSafely(operationId, request, async () => (await this.#reporter()).reportFailure({ ...requestIds, reason: 'turn_limit' }))
             }
         } else {
             const reason = result.reason ?? 'unknown error'
             firingOutcome = 'failed'
             if (request.joined) {
-                await reportSafely(operationId, request, () => reportFollowerEnded({ ...requestIds, end: { kind: 'failed', reason } }))
+                await reportSafely(operationId, request, async () => (await this.#reporter()).reportFollowerEnded({ ...requestIds, end: { kind: 'failed', reason } }))
             } else {
                 // A failed run leaves the requests that joined it but were not placed yet still
                 // queued: end them before the leader, while nothing else can place them.
                 await this.#endUnsettledFollowers(reason)
-                await reportSafely(operationId, request, () => reportFailure({ ...requestIds, reason }))
+                await reportSafely(operationId, request, async () => (await this.#reporter()).reportFailure({ ...requestIds, reason }))
             }
         }
         if (request.cronId && firingOutcome) {
@@ -1320,9 +1476,9 @@ export class PiAgent extends Agent<Env> {
         })
         // The leader is already reported, so these were the run's last requests: the sandbox goes.
         // Every follower holds the run id its leader started, so any of them names the run.
-        if (Object.keys(remaining).length === 0) await this.#shutdownSandbox('failed', pendingRunId(followers[0][1]))
+        if (Object.keys(remaining).length === 0) await this.#stopRunContainers('failed', pendingRunId(followers[0][1]))
         for (const [operationId, follower] of followers) {
-            await reportSafely(operationId, follower, () => reportFollowerEnded({
+            await reportSafely(operationId, follower, async () => (await this.#reporter()).reportFollowerEnded({
                 threadId: follower.threadId,
                 requestMessageId: follower.requestMessageId,
                 statusId: follower.statusId,
@@ -1394,6 +1550,15 @@ export class PiAgent extends Agent<Env> {
     }
 
     /**
+     * The model the thread's runs use: the one a request picked (`THREAD_MODEL_KEY`), else the
+     * harness's own default. The harness starts every run on this model.
+     */
+    #currentModel(): string {
+        return this.ctx.storage.kv.get<string>(THREAD_MODEL_KEY)
+            ?? (this.#harnessKind === 'claude-code' ? CLAUDE_CODE_DEFAULT_MODEL : defaultModel.id)
+    }
+
+    /**
      * Reads, changes and saves the pending requests in one storage transaction, so two requests
      * cannot overwrite each other's record. `change` says whether it changed the map. Ends the run
      * (clears `#runId`) when the last pending request goes, so the next request starts a new one.
@@ -1432,11 +1597,20 @@ export class PiAgent extends Agent<Env> {
      * and that clears `#runId`, so `#currentRunId()` would no longer know the run.
      */
     async #shutdownSandbox(reason: string, runId: string): Promise<void> {
+        // Never reached since the last shutdown: no container can be running, so its object sleeps on.
+        if (!this.ctx.storage.kv.get<boolean>(SANDBOX_REACHED_KEY)) return
+        this.ctx.storage.kv.delete(SANDBOX_REACHED_KEY)
         try {
-            await this.#sandbox().shutdown({ reason })
+            await sandboxClient(this.env, this.ctx.id.toString()).shutdown({ reason })
         } catch (error) {
             log('sandbox shutdown failed', { runId, reason, error: String(error) })
         }
+    }
+
+    /** The run's last request is reported: its sandbox and its harness's container both stop now. */
+    async #stopRunContainers(reason: string, runId: string): Promise<void> {
+        await this.#shutdownSandbox(reason, runId)
+        await this.#harness.stopIdleContainer(reason, runId)
     }
 
     async isNew() {

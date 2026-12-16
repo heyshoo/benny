@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { env } from 'cloudflare:workers'
 import { getAgentByName } from 'agents'
-import { github } from './bot'
+import { originalAppBot } from './bot'
 import { log } from './log'
 import type { PiAgent } from './pi-agent'
 
@@ -19,6 +19,7 @@ export const devRoutes = new Hono()
  */
 devRoutes.post('/dev/crons/fire', async (c) => {
     if ((env.DEV_ROUTES_ENABLED as string) !== 'true') return c.notFound()
+    const { github } = await originalAppBot()
     const body = await c.req.text()
     // The same HMAC as a GitHub webhook, compared in constant time by the adapter.
     if (!github.isSignedByGitHub(body, c.req.header('x-hub-signature-256') ?? null)) return c.text('invalid signature', 401)

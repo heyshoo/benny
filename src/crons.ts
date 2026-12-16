@@ -1,13 +1,14 @@
 import { Cron } from 'croner'
 import { defineExtension, defineTool } from '@earendil-works/pi-durable'
-import { bot, github } from './bot'
+import { originalAppBot } from './bot'
 import { log } from './log'
 
 // Crons (`docs/crons/plan.md`): a schedule, a timezone and a prompt kept for one issue. `PiAgent`
 // owns the cron and its timer; this file checks a schedule, keeps the copy of every cron in
 // ChatStateDO (the count of crons, later the cron list), and defines `set_cron` and `remove_cron`.
 
-// `bot.ts` imports `pi-agent.ts`, which imports this file. Use `bot` and `github` only inside
+// Crons belong to the original App only, so every function here takes its `bot` and `github` from
+// `originalAppBot()`. `bot.ts` imports `pi-agent.ts`, which imports this file: read them inside
 // functions, never at module level.
 
 /** The shortest time between two firings (plan, requirement 10). */
@@ -25,7 +26,7 @@ const KEPT_FIRINGS = 7
  */
 export const CHECKED_FIRINGS = 25
 
-/** How one firing ended. `stopped` is a member's stop, so it counts neither way; the 30-minute pause is `failed`. */
+/** How one firing ended. `stopped` is a member's stop, so it counts neither way; the 4-hour pause is `failed`. */
 export type FiringOutcome = 'running' | 'replied' | 'failed' | 'stopped' | 'skipped'
 
 export type CronFiring = { at: number; outcome: FiringOutcome; requestId?: string; note?: string }
@@ -116,6 +117,7 @@ const CRON_THREADS_LOCK_WAIT_MS = 200
  * two crons set at once must not drop each other's entry.
  */
 const updateCronThreads = async (change: (threads: string[]) => string[]) => {
+    const { bot } = await originalAppBot()
     const state = bot.getState()
     for (let attempt = 0; attempt < CRON_THREADS_LOCK_ATTEMPTS; attempt++) {
         const lock = await state.acquireLock(CRON_THREADS_KEY, CRON_THREADS_LOCK_TTL_MS)
@@ -135,6 +137,7 @@ const updateCronThreads = async (change: (threads: string[]) => string[]) => {
 
 /** Copies the record into ChatStateDO, so counting the crons, or listing them later, wakes no `PiAgent`. */
 export const saveCronCopy = async (record: CronRecord) => {
+    const { bot } = await originalAppBot()
     await bot.initialize()
     const state = bot.getState()
     await state.set(cronKey(record.threadId), record)
@@ -144,6 +147,7 @@ export const saveCronCopy = async (record: CronRecord) => {
 }
 
 export const deleteCronCopy = async (threadId: string) => {
+    const { bot } = await originalAppBot()
     await bot.initialize()
     await bot.getState().delete(cronKey(threadId))
     await updateCronThreads((threads) => threads.filter((kept) => kept !== threadId))
@@ -151,6 +155,7 @@ export const deleteCronCopy = async (threadId: string) => {
 
 /** Every cron's copy, from ChatStateDO only: what the cron list shows. */
 export const readCronCopies = async (): Promise<CronRecord[]> => {
+    const { bot } = await originalAppBot()
     await bot.initialize()
     const state = bot.getState()
     const threads = (await state.get<string[]>(CRON_THREADS_KEY)) ?? []
@@ -163,6 +168,7 @@ export const countCrons = async () => (await readCronCopies()).filter((record) =
 
 /** Posts a comment in the cron's issue and returns its id: the firing's request, or the note that pauses it. */
 export const postInIssue = async (threadId: string, text: string): Promise<string> => {
+    const { bot, github } = await originalAppBot()
     await bot.initialize()
     const { id } = await github.postMessage(threadId, text)
     return id

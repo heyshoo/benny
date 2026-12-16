@@ -57,6 +57,8 @@ export default defineConfig(({ mode }) => {
 			entrypoint,
 			// Lets the account's Logpush jobs (Axiom today, R2 later) ship this Worker's logs; the jobs are set up outside this file.
 			logpush: true,
+			// Workers Logs too, so one request's lines can be read in the dashboard by `runId` without Axiom.
+			observability: { enabled: true },
 			env: {
 				// `development` in `.env` lets logs carry private text (src/log.ts); anything else keeps it out.
 				ENVIRONMENT: bindings.text('production'),
@@ -70,6 +72,10 @@ export default defineConfig(({ mode }) => {
 				EXA_API_KEY: bindings.secret(),
 				// The decision model, Jev through OpenRouter (src/jev/classify.ts).
 				OPENROUTER_KEY: bindings.secret(),
+				// Every GitHub App but the one above, with its encrypted secrets (src/github/apps.ts,
+				// docs/multi-app/plan.md). `APP_SECRETS_KEY` decrypts them.
+				APPS_DB: bindings.d1({ id: "b656a52d-62d7-4a49-aba3-47e2c8df6b97" }),
+				APP_SECRETS_KEY: bindings.secret(),
 				// The cron list's Cloudflare Access app (`src/cron-list.ts`): the team domain, such as
 				// `example.cloudflareaccess.com`, and the app's Application Audience (AUD) tag. Without
 				// both, the list answers 401 to everyone.

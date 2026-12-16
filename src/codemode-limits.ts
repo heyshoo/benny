@@ -3,13 +3,15 @@ import { CODEMODE_TOOL_NAME } from '@earendil-works/pi-durable/codemode'
 import { log, type LogIds } from './log'
 
 // Caps on the work code mode scripts do in one run (plan section 2). A run's `maxTurns` bounds the
-// model's steps, not the tool calls a script makes inside one step: without these caps, 50 scripts
-// of 100 calls would be 5,000 `RepoDO` calls in one run. A script's CPU is not `PiAgent`'s: each
+// model's steps, not the tool calls a script makes inside one step: without these caps, 1000 scripts
+// of 100 calls would be 100,000 `RepoDO` calls in one run. A script's CPU is not `PiAgent`'s: each
 // script runs in its own `CODEMODE_SANDBOX` object (`src/codemode.ts`), so the script cap bounds a
 // run's latency and cost, and the nested cap alone bounds the `RepoDO` work.
+// The script cap is one script per step of `maxTurns` (with code mode on the model reads only
+// through scripts), so it follows `maxTurns`; the nested cap is a `RepoDO` budget and does not.
 const MAX_CALLS_PER_SCRIPT = 100
 const MAX_CALLS_PER_RUN = 300
-const MAX_SCRIPTS_PER_RUN = 50
+const MAX_SCRIPTS_PER_RUN = 1000
 
 // Each text names the cap it hit. A nested call's text is what the script's `await tools.read(...)`
 // rejects with, so the script can print it; a script's text is the tool error the model reads.
@@ -55,7 +57,7 @@ export const codemodeCallRefusal = (call: ToolHookCall, runCount: number): Codem
     const kind = codemodeCallKind(call)
     if (kind === undefined) return undefined
     if (kind === 'script') {
-        // Counted before it runs, so the 51st script is the first one refused.
+        // Counted before it runs, so the 1001st script is the first one refused.
         if (runCount > MAX_SCRIPTS_PER_RUN) return { cap: 'scripts-per-run', block: SCRIPTS_PER_RUN_TEXT }
         return undefined
     }

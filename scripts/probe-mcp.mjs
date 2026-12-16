@@ -55,8 +55,10 @@ const fakeRepoWorkspace = { fs: { grep: async () => grepMatches } }
 
 const currentRunId = async () => 'run-1'
 const callStore = new Map()
+const bennyLogin = () => 'bobby-sb[bot]'
 const github = githubTools({
     octokit: async () => fakeOctokit,
+    bennyLogin,
     allowedRepos: async () => ['acme/widgets'],
     thread: async () => ({ owner: 'acme', repo: 'widgets', number: 1 }),
     runMayWrite: async () => true,
@@ -68,7 +70,7 @@ const github = githubTools({
     currentRunId,
     markPrReady: async () => {},
 })
-const web = createWebTools({ apiKey: undefined, secrets: [], currentRunId })
+const web = createWebTools({ apiKey: () => undefined, secrets: () => [], currentRunId })
 const repoFiles = workspaceTools(fakeRepoWorkspace, { currentRunId })
 const readExtensions = [repoFiles, github.read, web.extension]
 const readTools = readExtensions.flatMap((extension) => extension.tools ?? [])
@@ -344,6 +346,7 @@ const countRunWrite = (kind) => {
 let threadWork = null
 const writeAccess = {
     octokit: async () => fakeWriteOctokit,
+    bennyLogin,
     thread: async () => ({ owner: 'acme', repo: 'widgets', type: 'issue', number: 1 }),
     runMayWrite: async () => runMayWriteNow,
     countRunWrite,

@@ -3,6 +3,7 @@ import { Workspace, type WorkspaceStub } from "@cloudflare/computer";
 import { applyCompare, archiveCheckout, fetchCompare, importTarball, importTarStream, REPO_DIR, type ImportCounts } from './checkout'
 import { lowerRepoName } from './github/contract'
 import { githubJson } from './github/rest'
+import { DAY_MS, idleAlarmDecision, PUBLIC_COPY_IDLE_DAYS } from './idle-expiry'
 import { log, type LogIds } from './log'
 import { fetchPublicTarball, PUBLIC_REPO_LIMITS } from './public-repo'
 
@@ -24,7 +25,17 @@ const COMMIT_KEY = 'commit'
 // the directory before it writes the new files.
 const PUBLIC_IMPORT_KEY = 'publicImport'
 const PUBLIC_COPY_FRESH_MS = 24 * 60 * 60 * 1000
-type PublicImport = ImportCounts & { importedAt: number }
+/** `name` is `owner/repo`; a copy imported before it was stored has none. */
+type PublicImport = ImportCounts & { importedAt: number; name?: string }
+
+// A public copy's last use: an import, or a file tool reaching `__getWorkspaceStub`. The alarm
+// deletes the copy once it has gone unused for `PUBLIC_COPY_IDLE_DAYS`. A thread repo's own copy
+// never sets either, so it is never deleted this way.
+const PUBLIC_LAST_USED_KEY = 'publicLastUsedAt'
+const PUBLIC_COPY_IDLE_MS = PUBLIC_COPY_IDLE_DAYS * DAY_MS
+// Each write of the last use is a billed row write, and every file tool call reaches
+// `__getWorkspaceStub`: within this long of the stored time, a use is not written again.
+const LAST_USED_WRITE_INTERVAL_MS = 60 * 60 * 1000
 
 // One object per GitHub repo. It holds the only copy of its default branch, as files without git
 // history; thread agents read it over RPC and never write to it (requirements 1-3, 23).
@@ -45,9 +56,41 @@ export class RepoDO extends DurableObject<Env> {
     #importingPublic: Promise<ImportCounts> | undefined
 
     // Lets another object read this workspace through `getWorkspace(stub)`.
+    // The public file tools run no other method here, so this is where a read counts as a use.
     async __getWorkspaceStub(): Promise<WorkspaceStub> {
+        if (this.ctx.storage.kv.get<PublicImport>(PUBLIC_IMPORT_KEY)) {
+            const lastUsedAt = this.ctx.storage.kv.get<number>(PUBLIC_LAST_USED_KEY)
+            if (lastUsedAt === undefined || Date.now() - lastUsedAt >= LAST_USED_WRITE_INTERVAL_MS) await this.#recordPublicUse()
+        }
         await this.workspace.ready();
         return this.workspace.stub();
+    }
+
+    async #recordPublicUse(): Promise<void> {
+        this.ctx.storage.kv.put<number>(PUBLIC_LAST_USED_KEY, Date.now())
+        // One alarm at a time, as in `BranchDO.touch`: a used copy does not move it, the alarm re-arms itself.
+        if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + PUBLIC_COPY_IDLE_MS)
+    }
+
+    /** Deletes a public copy unused for `PUBLIC_COPY_IDLE_DAYS`; only `#recordPublicUse` arms it. */
+    async alarm(): Promise<void> {
+        // A thread repo's copy never arms this alarm; if one ever fires there, it keeps its files.
+        if (this.ctx.storage.kv.get<string>(COMMIT_KEY)) return
+        const lastUsedAt = this.ctx.storage.kv.get<number>(PUBLIC_LAST_USED_KEY)
+        const decision = idleAlarmDecision({ lastUsedAt, now: Date.now(), idleMs: PUBLIC_COPY_IDLE_MS })
+        if (!decision.expired) {
+            await this.ctx.storage.setAlarm(decision.nextCheckAt)
+            return
+        }
+        const stored = this.ctx.storage.kv.get<PublicImport>(PUBLIC_IMPORT_KEY)
+        // The object holds only the public copy (its files, `publicImport`, the last use), so all of
+        // it goes. `deleteAll` clears the alarm too; `PiAgent`'s list of a thread's open repos stays.
+        await this.ctx.storage.deleteAll()
+        log('public repo copy deleted', {
+            name: stored?.name, files: stored?.files, bytes: stored?.bytes, idleDays: lastUsedAt === undefined ? undefined : Math.floor((Date.now() - lastUsedAt) / DAY_MS),
+        })
+        // As in `destroy`: the in-memory workspace still caches the deleted files.
+        this.ctx.abort('public repo copy deleted')
     }
 
     /** The checkout as one ustar stream, secret files and the root `.git` left out, for a sandbox copy. */
@@ -108,6 +151,8 @@ export class RepoDO extends DurableObject<Env> {
      * Past a cap this throws and keeps no copy, so `PiAgent` records only a repo that is on disk.
      */
     async importPublic({ owner, repo, logIds }: { owner: string; repo: string; logIds: LogIds }): Promise<ImportCounts> {
+        // Before the import, so a copy whose import failed half way is still deleted when idle.
+        await this.#recordPublicUse()
         const stored = this.ctx.storage.kv.get<PublicImport>(PUBLIC_IMPORT_KEY)
         if (stored && Date.now() - stored.importedAt < PUBLIC_COPY_FRESH_MS) {
             log('public repo reused', { ...logIds, owner, repo, files: stored.files, ageMs: Date.now() - stored.importedAt })
@@ -127,7 +172,7 @@ export class RepoDO extends DurableObject<Env> {
                 fs: this.workspace.fs, directory: REPO_DIR, tarball,
                 maxBytes: PUBLIC_REPO_LIMITS.bytes, maxFiles: PUBLIC_REPO_LIMITS.files,
             })
-            this.ctx.storage.kv.put<PublicImport>(PUBLIC_IMPORT_KEY, { ...counts, importedAt: Date.now() })
+            this.ctx.storage.kv.put<PublicImport>(PUBLIC_IMPORT_KEY, { ...counts, importedAt: Date.now(), name: lowerRepoName(owner, repo) })
             log('public repo imported', { ...logIds, owner, repo, ...counts, ms: Date.now() - startedAt })
             return counts
         })().finally(() => {

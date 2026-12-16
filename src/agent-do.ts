@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
+import { DAY_MS, idleAlarmDecision, TRANSCRIPT_IDLE_DAYS } from './idle-expiry'
 import { log } from './log'
 import type { PrChanges } from './pi-agent'
 import { readCappedText } from './sandbox-shell'
@@ -9,8 +10,8 @@ import { wait } from './wait'
 // The thread's Claude Code container (issue #61). `AgentDO` starts it, runs one task at a time as
 // one `exec` of the runner (`agent/run.mjs`), and turns the runner's JSON lines into a report.
 // It also copies the thread's code into `/workspace`, keeps each task's report, and saves the
-// session transcript so a lost container can resume. The subscription token is the env of one
-// exec only: never in the image, never logged.
+// session transcript so a lost container can resume (deleted 30 days after the thread's last task).
+// The subscription token is the env of one exec only: never in the image, never logged.
 
 /** A task gets 15 minutes unless the caller asks for less, and never more. */
 const DEFAULT_TASK_SECONDS = 15 * 60
@@ -81,6 +82,12 @@ const TRANSCRIPT_CHUNK_BYTES = 1024 * 1024
  */
 const MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
 const TRANSCRIPT_TIMEOUT_SECONDS = 2 * 60
+/**
+ * When the thread's last task started. The alarm deletes the saved transcript once no task has
+ * started for `TRANSCRIPT_IDLE_DAYS`; the reports and every other key stay.
+ */
+const LAST_TASK_KEY = 'lastTaskAt'
+const TRANSCRIPT_IDLE_MS = TRANSCRIPT_IDLE_DAYS * DAY_MS
 /** A session id goes into a `find -name`, so it may hold only these characters. */
 const SESSION_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/
 
@@ -91,6 +98,8 @@ export type AgentTask = {
     instructions?: string
     /** The `sessionId` of an earlier task in this container, to continue its conversation. */
     resumeSessionId?: string
+    /** The Claude model for this task; the runner's own default when absent. */
+    model?: string
     taskId: string
     runId: string
     /** Benny's MCP route; the runner sends `mcpToken` as its bearer. Both absent: a task with no Benny tools. */
@@ -300,6 +309,10 @@ export class AgentDO extends DurableObject<AgentEnv> {
         // A task this object did not start (it restarted since): its runner may still be going, and
         // two runners would write one session file.
         await this.#stopOrphanTask(task.runId)
+        this.ctx.storage.kv.put<number>(LAST_TASK_KEY, Date.now())
+        // Before the second running check, which covers a task started during these awaits.
+        // One alarm at a time, as in `BranchDO.touch`: the alarm re-arms itself while tasks keep coming.
+        if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + TRANSCRIPT_IDLE_MS)
         if (this.#running) throw new Error(`Task ${(this.#running as RunningTask).taskId} is still running: one task at a time`)
         const running: RunningTask = { taskId: task.taskId, runId: task.runId, stopRequested: false, execAbort: new AbortController() }
         // Set before returning, so the caller's first `taskReport` already finds the task running.
@@ -344,7 +357,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
 
             execStartedAt = Date.now()
             const runnerInput = JSON.stringify({
-                prompt: task.prompt, instructions: task.instructions, resumeSessionId: task.resumeSessionId, mcpUrl: task.mcpUrl,
+                prompt: task.prompt, instructions: task.instructions, resumeSessionId: task.resumeSessionId, mcpUrl: task.mcpUrl, model: task.model,
             })
             const execProcess = await container.exec(
                 ['timeout', `--kill-after=${KILL_AFTER_SECONDS}`, String(timeoutSeconds), 'node', RUNNER_PATH],
@@ -618,6 +631,33 @@ export class AgentDO extends DurableObject<AgentEnv> {
     }
 
     /**
+     * Deletes the saved transcript once no task has started for `TRANSCRIPT_IDLE_DAYS`. Only
+     * `startTask` arms the alarm: the container's idle clock (`setInactivityTimeout`) is the
+     * runtime's own and sets no alarm here. A later resume finds no transcript and starts a new
+     * session, as after a transcript too big to save.
+     */
+    async alarm(): Promise<void> {
+        const lastTaskAt = this.ctx.storage.kv.get<number>(LAST_TASK_KEY)
+        const decision = idleAlarmDecision({ lastUsedAt: lastTaskAt, now: Date.now(), idleMs: TRANSCRIPT_IDLE_MS })
+        if (!decision.expired) {
+            await this.ctx.storage.setAlarm(decision.nextCheckAt)
+            return
+        }
+        const { sql } = this.ctx.storage
+        const deleted = this.ctx.storage.transactionSync(() => {
+            sql.exec('CREATE TABLE IF NOT EXISTS transcript_chunks (chunk INTEGER PRIMARY KEY, data BLOB NOT NULL)')
+            const { bytes } = sql.exec<{ bytes: number }>('SELECT COALESCE(SUM(length(data)), 0) AS bytes FROM transcript_chunks').one()
+            const hadTranscript = bytes > 0 || this.ctx.storage.kv.get<string>(TRANSCRIPT_SESSION_KEY) !== undefined
+            sql.exec('DELETE FROM transcript_chunks')
+            this.ctx.storage.kv.delete(TRANSCRIPT_SESSION_KEY)
+            return hadTranscript ? { bytes } : undefined
+        })
+        if (deleted) {
+            log('agent transcript deleted', { bytes: deleted.bytes, idleDays: lastTaskAt === undefined ? undefined : Math.floor((Date.now() - lastTaskAt) / DAY_MS) })
+        }
+    }
+
+    /**
      * Stops the task `taskId` if it is the one running: TERM to the runner, which aborts the SDK,
      * then the exec's abort if the runner is still there 15 s later. Answers whether it ran.
      */
@@ -655,6 +695,23 @@ export class AgentDO extends DurableObject<AgentEnv> {
         return true
     }
 
+    /**
+     * Destroys the container when no task runs in it, as soon as a run's last request is reported,
+     * so an idle container is not billed for `CONTAINER_IDLE_MS`. A task that started meanwhile (a
+     * new request) keeps it. Answers whether it was destroyed.
+     */
+    async destroyIdleContainer(reason: string): Promise<boolean> {
+        const container = this.ctx.container
+        if (!container?.running) return false
+        if (this.#running || this.#starting || this.ctx.storage.kv.get<string>(RUNNING_TASK_KEY)) {
+            log('agent container kept', { reason, runId: this.#running?.runId })
+            return false
+        }
+        await container.destroy()
+        log('agent container destroyed', { reason })
+        return true
+    }
+
     /** Starts the container when it is down and waits until it takes commands. Answers the ms waited. */
     async #startContainer(runId: string): Promise<number> {
         if (this.#starting) return this.#starting
@@ -663,7 +720,7 @@ export class AgentDO extends DurableObject<AgentEnv> {
         if (container.running) return 0
         this.#starting = (async () => {
             const startedAt = Date.now()
-            container.start({ image: container.images.agent, instance: 'standard-2', enableInternet: true })
+            container.start({ image: container.images.agent, instance: 'standard-1', enableInternet: true })
             // `start()` does not report a failed start; only `monitor()` does. Never awaited: it
             // settles when the container exits.
             container

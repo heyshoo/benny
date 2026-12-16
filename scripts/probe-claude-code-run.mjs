@@ -943,21 +943,28 @@ const fakeContainer = () => {
     return container
 }
 
-/** `ctx.storage` with `kv`, a `sql` that keeps the transcript rows, and `transactionSync`. */
+/** `ctx.storage` with `kv`, a `sql` that keeps the transcript rows, `transactionSync`, and one alarm. */
 const fakeAgentStorage = () => {
     const transcriptRows = []
-    return {
+    const storage = {
         kv: memoryStore(),
         transcriptRows,
+        alarmAt: null,
         sql: {
             exec: (query, ...params) => {
                 if (query.startsWith('DELETE FROM transcript_chunks')) transcriptRows.length = 0
                 if (query.startsWith('INSERT INTO transcript_chunks')) transcriptRows.push(params[1])
-                return { toArray: () => transcriptRows.map((data) => ({ data })) }
+                return {
+                    toArray: () => transcriptRows.map((data) => ({ data })),
+                    one: () => ({ bytes: transcriptRows.reduce((total, data) => total + data.byteLength, 0) }),
+                }
             },
         },
         transactionSync: (body) => body(),
+        getAlarm: async () => storage.alarmAt,
+        setAlarm: async (time) => { storage.alarmAt = time },
     }
+    return storage
 }
 
 const agentSetup = () => {
@@ -1060,6 +1067,34 @@ await check('AgentDO: a transcript up to 8 MiB is saved in rows; a bigger one is
     const notSaved = logLines.find((line) => line.message === 'agent transcript not saved')
     assert.equal(notSaved.tooBig, true)
     assert.equal(notSaved.maxBytes, 8 * 1024 * 1024)
+})
+
+await check('AgentDO: a task arms the 30-day alarm; an idle thread loses only its transcript, a used one re-arms', async () => {
+    const { container, storage, newObject } = agentSetup()
+    const agent = newObject()
+    const dayMs = 24 * 60 * 60 * 1000
+    await agent.startTask(agentTask('task-1'))
+    await runnersStarted(container, 1)
+    const [runner] = container.runners
+    runner.emit({ type: 'session', sessionId: 'session-1', mcpServers: [] })
+    runner.emit({ type: 'result', answer: 'ok', isError: false, subtype: 'success', turns: 1, sessionCostUsd: 0.01, sessionId: 'session-1', deniedToolCalls: 0 })
+    runner.finish(0)
+    await taskDone(agent, 'task-1')
+    const lastTaskAt = storage.kv.get('lastTaskAt')
+    assert.equal(storage.alarmAt, lastTaskAt + 30 * dayMs)
+    assert.ok(storage.transcriptRows.length > 0)
+    // Used 10 days ago: the alarm moves to 30 days after that use, and the transcript stays.
+    storage.kv.put('lastTaskAt', Date.now() - 10 * dayMs)
+    await agent.alarm()
+    assert.equal(storage.alarmAt, storage.kv.get('lastTaskAt') + 30 * dayMs)
+    assert.ok(storage.transcriptRows.length > 0)
+    // Idle for 31 days: the transcript goes, the report and the last task time stay.
+    storage.kv.put('lastTaskAt', Date.now() - 31 * dayMs)
+    await agent.alarm()
+    assert.equal(storage.transcriptRows.length, 0)
+    assert.equal(storage.kv.get('transcriptSessionId'), undefined)
+    assert.ok(storage.kv.get('report:task-1'), 'the report is kept')
+    assert.ok(logLines.some((line) => line.message === 'agent transcript deleted' && line.idleDays === 31))
 })
 
 await check('AgentDO: the task goes to the runner on stdin, so a prompt over 128 KiB never reaches argv', async () => {

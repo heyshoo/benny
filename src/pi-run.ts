@@ -10,6 +10,7 @@ import { mergedIntervalsMs, type SandboxDetails, type SandboxInterval } from "./
 // before the contract; the footnote's counts are read from pi's transcript here.
 
 export class PiRun implements Harness {
+    readonly usesSandbox = true
     readonly #pi: PiHarness
     // Benny's tools as pi extensions: `hideTools` finds the registrations its names belong to.
     readonly #registry: Registry
@@ -52,6 +53,10 @@ export class PiRun implements Harness {
         return this.#pi.session().wait(operationId)
     }
 
+    async setModel(modelId: string): Promise<void> {
+        await this.#pi.session().setModel({ provider: 'opencode-go', id: modelId })
+    }
+
     async abort(operationId?: string): Promise<void> {
         await this.#pi.session().abort(operationId)
     }
@@ -67,6 +72,9 @@ export class PiRun implements Harness {
     // Counts only the messages after `messageCountBefore`, which inherits the compaction index
     // issue (#21): after a compaction that count points into a shorter list. pi-ai's
     // `usage.input` alone leaves cached tokens out, so `tokensIn` adds `cacheRead` and `cacheWrite`.
+    // pi runs inside this object: there is no container of its own to stop.
+    async stopIdleContainer(): Promise<void> {}
+
     async usageSince(messageCountBefore: number): Promise<RunUsage> {
         const usage: RunUsage = {
             tokensIn: 0, cachedTokensIn: 0, tokensOut: 0, toolCalls: 0, webSearches: 0, webFetches: 0,

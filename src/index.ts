@@ -1,5 +1,5 @@
 import { Context, Hono } from 'hono'
-import { bot } from './bot'
+import { appBot } from './bot'
 import { handleRepoWebhook } from './push-webhook'
 import { cronList } from './cron-list'
 import { devRoutes } from './dev-routes'
@@ -9,6 +9,7 @@ import { getAgentByName } from 'agents'
 import { unknownTaskReply, verifiedThreadIdOfTaskToken, type McpRequest } from './mcp-tools'
 import type { PiAgent } from './pi-agent'
 import { log } from './log'
+import { loadApp, originalAppId } from './github/apps'
 
 
 export { PiAgent } from './pi-agent'
@@ -39,11 +40,20 @@ app.post('/api/webhooks/github', async (c: Context) => {
 			void task;
 		}
 	}
+	// GitHub names the App on every App webhook; a delivery without the header is from a script that
+	// predates multi-App (`scripts/test-webhook.mjs`), so it belongs to the original App.
+	const targetAppId = Number(c.req.header('x-github-hook-installation-target-id'))
+	const appId = Number.isNaN(targetAppId) ? originalAppId() : targetAppId
+	if (!(await loadApp(appId))) {
+		log('webhook for unknown app', { appId, deliveryId: c.req.header('x-github-delivery') })
+		return c.text('unknown GitHub App', 404)
+	}
+	const appBotForWebhook = await appBot(appId)
 	// Push and App-removal events maintain the RepoDO copies and never reach the Chat SDK,
 	// which needs to read the body itself for every other event.
-	const repoResponse = await handleRepoWebhook(c.req.raw, waitUntil)
+	const repoResponse = await handleRepoWebhook(appBotForWebhook, c.req.raw, waitUntil)
 	if (repoResponse) return repoResponse
-	return bot.webhooks.github(c.req.raw, { waitUntil });
+	return appBotForWebhook.bot.webhooks.github(c.req.raw, { waitUntil });
 
 })
 

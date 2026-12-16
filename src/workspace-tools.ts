@@ -14,10 +14,18 @@ import { capOutput, isListingTool } from './tool-output-cap'
 const REFUSED_TEXT = 'Refused: this is a secret file. Benny does not read secret files.'
 
 /**
- * A set whose every call names the copy it reads (the public repos, one copy each): `repo` joins
- * each tool's parameters, and `workspaceFor` turns it into the workspace, or throws a refusal.
+ * A copy in another Durable Object (a RepoDO or BranchDO). Every call opens its own client and
+ * closes it when the call ends: an open client holds a connection that keeps that object awake,
+ * and billed, until the client is closed.
  */
-type RepoArgument = { workspaceFor: (repo: string) => LazyWorkspaceClient | Workspace; description: string }
+type RemoteWorkspace = { open: () => LazyWorkspaceClient }
+
+/**
+ * A set whose every call names the copy it reads (the public repos, one copy each): `repo` joins
+ * each tool's parameters, and `workspaceFor` opens a client for that copy, or throws a refusal.
+ * The call closes the client, as for a `RemoteWorkspace`.
+ */
+type RepoArgument = { workspaceFor: (repo: string) => LazyWorkspaceClient; description: string }
 
 // A `RepoArgument` set has no workspace of its own: this empty one only gives the tool names and
 // schemas, and every call gets the workspace `workspaceFor` names.
@@ -103,24 +111,19 @@ const OFFERED_TOOLS = new Set(['read', 'ls', 'find', 'grep', ...WRITING_TOOLS])
 // The same workspace can back two sets (the repo copy and the PR changes), so the name, the
 // tool-name prefix and the descriptions are options.
 export const workspaceTools = (
-    source: LazyWorkspaceClient | Workspace | RepoArgument,
+    source: Workspace | RemoteWorkspace | RepoArgument,
     { name = 'workspace', toolPrefix = '', describe = (description: string) => description, currentRunId, callers, writeAccess, resultNote }: WorkspaceToolsOptions,
 ) => {
-    // One tool set per workspace, made on that workspace's first call. The lazy client reaches its
-    // RepoDO then. Its `fs` has wider overloads than the tools' file-store boundary, so cast to the
-    // shape the tools read.
-    const toolSets = new Map<unknown, ReturnType<typeof createPiTools>>()
-    const toolSetFor = (target: LazyWorkspaceClient | Workspace) => {
-        const found = toolSets.get(target)
-        if (found) return found
-        const made = createPiTools({ workspace: target as unknown as Workspace, readonly: !writeAccess })
-        toolSets.set(target, made)
-        return made
-    }
+    // A lazy client's `fs` has wider overloads than the tools' file-store boundary, so cast to the
+    // shape the tools read. Making a tool set only builds the tool list; nothing is called.
+    const toolSetFor = (target: LazyWorkspaceClient | Workspace) =>
+        createPiTools({ workspace: target as unknown as Workspace, readonly: !writeAccess })
     const repoArgument = 'workspaceFor' in source ? source : undefined
-    const workspace = repoArgument ? NO_WORKSPACE : source as LazyWorkspaceClient | Workspace
+    const remote = 'open' in source ? source : undefined
+    // A local workspace (this thread's own) keeps one tool set; a remote one gets a set per call.
+    const localToolSet = repoArgument || remote ? undefined : toolSetFor(source as Workspace)
     // The names, descriptions and schemas are the same for every workspace.
-    const { tools } = toolSetFor(workspace)
+    const { tools } = localToolSet ?? toolSetFor(NO_WORKSPACE)
 
     return defineExtension({
         name,
@@ -145,13 +148,14 @@ export const workspaceTools = (
                 async execute(args, api) {
                     const startedAt = Date.now()
                     // The arguments without `repo`, which names a workspace and is not a file path.
-                    let target = workspace
                     let callArgs = args
                     let repoRefusal: string | undefined
+                    // The client this call opened, closed below when the call ends.
+                    let opened: LazyWorkspaceClient | undefined
                     if (repoArgument) {
                         const { repo, ...rest } = (args ?? {}) as Record<string, unknown>
                         try {
-                            target = repoArgument.workspaceFor(String(repo ?? ''))
+                            opened = repoArgument.workspaceFor(String(repo ?? ''))
                             callArgs = rest
                         } catch (error) {
                             repoRefusal = `${toolName} ${error instanceof Error ? error.message : String(error)}`
@@ -163,13 +167,20 @@ export const workspaceTools = (
                         ? (!(await writeAccess.mayWrite()) ? writeAccess.refusedText
                             : namesForbiddenPath(args) ? 'Refused: Benny never changes workflow files (.github/workflows, .github/actions) or the whole repo at once. Describe the change in your reply instead.' : undefined)
                         : undefined
-                    const result = refused
-                        ? { content: [{ type: 'text' as const, text: REFUSED_TEXT }], isError: true }
-                        : writeRefusal
-                            ? { content: [{ type: 'text' as const, text: writeRefusal }], isError: true }
-                            : repoRefusal
-                                ? { content: [{ type: 'text' as const, text: repoRefusal }], isError: true }
-                                : await toolSetFor(target).execute({ id: api.callId, name: tool.name, arguments: callArgs })
+                    const refusal = refused ? REFUSED_TEXT : writeRefusal ?? repoRefusal
+                    let result: { content: PiToolResultContent[]; isError: boolean }
+                    if (refusal) {
+                        opened?.[Symbol.dispose]()
+                        result = { content: [{ type: 'text' as const, text: refusal }], isError: true }
+                    } else {
+                        if (remote) opened = remote.open()
+                        try {
+                            const toolSet = localToolSet ?? toolSetFor(opened as LazyWorkspaceClient)
+                            result = await toolSet.execute({ id: api.callId, name: tool.name, arguments: callArgs })
+                        } finally {
+                            opened?.[Symbol.dispose]()
+                        }
+                    }
                     // Arguments can hold whole files (write, edit), so only the start is logged.
                     const argsFields = refused ? {} : { args: JSON.stringify(args).slice(0, 200) }
                     // The secret filter runs first: it drops whole items, and the cap counts what is left.

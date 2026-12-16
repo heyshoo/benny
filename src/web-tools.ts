@@ -19,7 +19,8 @@ const SEARCH_RESULT_COUNT = 5
 const SEARCH_TEXT_LIMIT = 1_000
 const FETCH_TEXT_LIMIT = 12_000
 // A run pays for every Exa call, so it gets a budget: one search pulls 5 page texts, and `maxTurns`
-// (50) alone would let one run spend 50 searches and 50 fetches on an answer.
+// (1000) alone would let one run spend 1000 searches and 1000 fetches on an answer. The budget is a
+// cost cap, not a share of the steps, so it stayed when `maxTurns` went from 50 to 1000.
 const MAX_SEARCHES_PER_RUN = 10
 const MAX_FETCHES_PER_RUN = 20
 const MAX_QUERY_LENGTH = 200
@@ -252,23 +253,23 @@ const LINK_NOT_ALLOWED_REFUSAL: Refusal = {
 }
 
 type WebToolsOptions = {
-    /** The Exa key, or undefined when the deployment has none. */
-    apiKey: string | undefined
-    /** Values that must never leave the Worker: the Worker's own secrets. */
-    secrets: string[]
+    /** The Exa key at each call, or undefined when the App has none. */
+    apiKey: () => string | undefined
+    /** The values that must never leave the Worker at each call: the App's own secrets. */
+    secrets: () => string[]
     /** The run a call belongs to, which its `tool`, `tool refused` and `exa` lines carry. */
     currentRunId: () => Promise<string | undefined>
 }
 
 /** The web tools, plus `noteRequest`, which records the links the requester's comment gave Benny. */
 export const createWebTools = ({ apiKey, secrets, currentRunId }: WebToolsOptions) => {
-    // Trimmed once: a binding can carry a trailing newline, which is not a valid header value,
-    // and the secret check must look for the same text that the header would carry.
-    const exaApiKey = apiKey?.trim()
+    // Trimmed at each call: a binding can carry a trailing newline, which is not a valid header
+    // value, and the secret check must look for the same text that the header would carry.
+    const exaApiKey = () => apiKey()?.trim()
     // Trimmed the same way: an untrimmed value would let the real key through `sensitiveRefusal`
     // and `maskSensitive`. A shorter value is not a secret worth looking for, and an empty binding
-    // is no value at all.
-    const secretValues = secrets.map((secret) => secret.trim()).filter((secret) => secret.length >= MIN_SECRET_LENGTH)
+    // is no value at all. Read at each call, so an App's own values are the ones hidden.
+    const secretValues = () => secrets().map((secret) => secret.trim()).filter((secret) => secret.length >= MIN_SECRET_LENGTH)
     // The links this run may read, and where each came from: this run's own `web_search` results or
     // the requester's comment. It is in memory, so an eviction forgets it: `web_fetch` then refuses,
     // and the model can search again to get the links back.
@@ -288,7 +289,7 @@ export const createWebTools = ({ apiKey, secrets, currentRunId }: WebToolsOption
      * the check found, so the log never holds it as it was.
      */
     const refuse = async (name: string, { rule, reason }: Refusal, refusedText: string) => {
-        log('tool refused', { name, rule, length: refusedText.length, masked: maskSensitive(refusedText, secretValues), runId: await currentRunId() })
+        log('tool refused', { name, rule, length: refusedText.length, masked: maskSensitive(refusedText, secretValues()), runId: await currentRunId() })
         return textResult(`${name} refused: ${reason}`, true)
     }
 
@@ -345,9 +346,10 @@ export const createWebTools = ({ apiKey, secrets, currentRunId }: WebToolsOption
                     // Read as text, not trusted as a string: a malformed argument reaches the
                     // checks and is refused there, instead of throwing here.
                     const queryText = String(query ?? '')
-                    const queryRefusal = sensitiveRefusal(queryText, 'query', secretValues)
+                    const queryRefusal = sensitiveRefusal(queryText, 'query', secretValues())
                     if (queryRefusal) return refuse('web_search', queryRefusal, queryText)
-                    if (!exaApiKey) {
+                    const searchKey = exaApiKey()
+                    if (!searchKey) {
                         await logTool('web_search', { query: queryText }, startedAt, true)
                         return textResult(NOT_SET_UP_TEXT, true)
                     }
@@ -359,7 +361,7 @@ export const createWebTools = ({ apiKey, secrets, currentRunId }: WebToolsOption
                         }, queryText)
                     }
                     searchesThisRun += 1
-                    const { results = [], error } = await callExa(exaApiKey, 'search', {
+                    const { results = [], error } = await callExa(searchKey, 'search', {
                         query: queryText,
                         numResults: SEARCH_RESULT_COUNT,
                         contents: { text: { maxCharacters: SEARCH_TEXT_LIMIT } },
@@ -417,9 +419,10 @@ export const createWebTools = ({ apiKey, secrets, currentRunId }: WebToolsOption
                     if (linkRefusal) return refuse('web_fetch', linkRefusal, normalUrl)
                     const linkSource = allowedLinks.get(normalUrl)
                     if (!linkSource) return refuse('web_fetch', LINK_NOT_ALLOWED_REFUSAL, normalUrl)
-                    const dataRefusal = sensitiveRefusal(normalUrl, 'url', secretValues)
+                    const dataRefusal = sensitiveRefusal(normalUrl, 'url', secretValues())
                     if (dataRefusal) return refuse('web_fetch', dataRefusal, normalUrl)
-                    if (!exaApiKey) {
+                    const fetchKey = exaApiKey()
+                    if (!fetchKey) {
                         await logTool('web_fetch', { url: normalUrl }, startedAt, true, { host: targetUrl.hostname, source: linkSource })
                         return textResult(NOT_SET_UP_TEXT, true)
                     }
@@ -433,7 +436,7 @@ export const createWebTools = ({ apiKey, secrets, currentRunId }: WebToolsOption
                     fetchesThisRun += 1
                     // Only the normal form goes to Exa: a query string or fragment could carry
                     // private data, and Exa would send it with the request.
-                    const { results = [], error } = await callExa(exaApiKey, 'contents', {
+                    const { results = [], error } = await callExa(fetchKey, 'contents', {
                         urls: [normalUrl],
                         text: { maxCharacters: FETCH_TEXT_LIMIT },
                     }, currentRunId)

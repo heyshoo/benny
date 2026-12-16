@@ -1,12 +1,12 @@
 // Runs one Claude Code task through the Claude Agent SDK and prints its events as JSON lines for
 // `AgentDO` (src/agent-do.ts), one per line: `session`, `tool`, `result`, then `error` or `stopped`
-// if it ends early. The task is stdin as JSON ({ prompt, instructions, resumeSessionId, mcpUrl }), not
-// an argument, which Linux caps at 128 KiB; the MCP bearer comes from MCP_TOKEN and the
+// if it ends early. The task is stdin as JSON ({ prompt, instructions, resumeSessionId, mcpUrl, model }),
+// not an argument, which Linux caps at 128 KiB; the MCP bearer comes from MCP_TOKEN and the
 // subscription token from CLAUDE_CODE_OAUTH_TOKEN, both the env of this one exec.
 import { query } from '@anthropic-ai/claude-agent-sdk'
 
 const MAX_TURNS = 30
-/** Pinned: Opus. */
+/** Pinned: Opus. The same id as `CLAUDE_CODE_DEFAULT_MODEL` in `src/claude-code-run.ts`, which this file cannot import. */
 const MODEL = 'claude-opus-5-5'
 /**
  * The subscription token is in this process's env and so readable by the model's Bash through
@@ -42,7 +42,7 @@ const STOP_EXIT_MS = 5000
 let taskJson = ''
 process.stdin.setEncoding('utf8')
 for await (const chunk of process.stdin) taskJson += chunk
-const { prompt, instructions, resumeSessionId, mcpUrl } = JSON.parse(taskJson)
+const { prompt, instructions, resumeSessionId, mcpUrl, model } = JSON.parse(taskJson)
 const mcpToken = process.env.MCP_TOKEN
 // Kept out of the env Claude Code inherits. The SDK still puts it on `claude`'s command line
 // (`--mcp-config`), where the model's Bash can see it with `ps`: it only names this task.
@@ -70,7 +70,7 @@ try {
         prompt,
         options: {
             cwd: '/workspace',
-            model: MODEL,
+            model: model ?? MODEL,
             systemPrompt: { type: 'preset', preset: 'claude_code', append: [SECRET_RULES, NO_ATTRIBUTION_RULE, instructions].filter(Boolean).join('\n\n') },
             // `attribution` is the current setting; `includeCoAuthoredBy` the older one it replaced.
             settings: { attribution: { commit: '', pr: '', sessionUrl: false }, includeCoAuthoredBy: false },

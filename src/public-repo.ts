@@ -1,5 +1,5 @@
 import { defineExtension, defineTool } from '@earendil-works/pi-durable'
-import { getWorkspace, type LazyWorkspaceClient } from '@cloudflare/computer'
+import { getWorkspace } from '@cloudflare/computer'
 import { lowerRepoName } from './github/contract'
 import { log } from './log'
 import type { RepoDO } from './repo-do'
@@ -80,21 +80,15 @@ type PublicRepoToolsOptions = {
  * `public_find` and `public_grep`, which read one imported copy at `/repo` paths like the repo tools.
  */
 export const publicRepoTools = ({ repoObjects, linkSource, openRepos, saveOpenRepos, currentRunId, callers }: PublicRepoToolsOptions) => {
-    // One lazy client per repo: the first call reaches its `RepoDO`, and later calls reuse the client.
-    const clients = new Map<string, LazyWorkspaceClient>()
-
     /** The workspace for `repo`, refused unless this thread imported it. */
     const workspaceFor = (repo: string) => {
         const name = repo.trim().toLowerCase()
         if (!openRepos().some((open) => open.name === name)) {
             throw new Error(`refused: this thread has not imported ${name}. Call public_import with its link first.`)
         }
-        const found = clients.get(name)
-        if (found) return found
+        // A new client per call; the tool closes it when the call ends, so the RepoDO can sleep.
         const [owner = '', repoName = ''] = name.split('/')
-        const client = getWorkspace(() => repoObjects().getByName(publicRepoObjectName(owner, repoName)))
-        clients.set(name, client)
-        return client
+        return getWorkspace(() => repoObjects().getByName(publicRepoObjectName(owner, repoName)))
     }
 
     const text = (body: string, isError = false) => ({ output: [{ type: 'text' as const, text: body }], isError })

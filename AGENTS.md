@@ -9,7 +9,7 @@ or agent.
   wakes the object and bills duration. The first mention calls `thread.subscribe()`; after that
   every message in the thread reaches `onSubscribedMessage`, and unsubscribed threads never
   touch a `PiAgent`.
-- **All bot state lives in `ChatStateDO`** (`chat-state-cloudflare-do`, one shared object):
+- **All bot state lives in `ChatStateDO`** (`chat-state-cloudflare-do`, one object per GitHub App):
   SDK subscriptions, locks and dedupe, thread state (`{ title }`), and the decision model's
   message window (`src/thread-window.ts`). Values round-trip as JSON: store timestamps as
   numbers, never `Date`.
@@ -35,6 +35,11 @@ or agent.
   `web_search` or the requester's own comment gave (`linkSource`, the `web_fetch` ledger), with no
   token, at 250 MB and 30,000 files, and at most 4 per thread. Its copy lives in its own `RepoDO`
   (`public:<owner>/<repo>`), and the thread's repo stays primary for every branch tool and PR.
+- **Each GitHub App is walled off** (`src/github/apps.ts`, `docs/multi-app/plan.md`): the original
+  App lives in the Worker's secrets, every other App is an encrypted row in the `APPS_DB` D1 database.
+  A Durable Object for a thread, repo copy or branch is named with `objectNameFor(app, name)`, so two
+  Apps on one repo share nothing; `tests/app-names.test.ts` fails on a lookup that skips it. A
+  non-original App runs on pi only, with no Claude Code and no crons.
 - **A read of another repo needs every requester to be a member of it** (`readRepo` in
   `src/github/tools.ts`), and never reads a private repo from a public thread's repo: the reply is
   public, so it must not hold private content.
