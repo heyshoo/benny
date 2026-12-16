@@ -19,7 +19,8 @@ const SEARCH_RESULT_COUNT = 5
 const SEARCH_TEXT_LIMIT = 1_000
 const FETCH_TEXT_LIMIT = 12_000
 // A run pays for every Exa call, so it gets a budget: one search pulls 5 page texts, and `maxTurns`
-// (50) alone would let one run spend 50 searches and 50 fetches on an answer.
+// (1000) alone would let one run spend 1000 searches and 1000 fetches on an answer. The budget is a
+// cost cap, not a share of the steps, so it stayed when `maxTurns` went from 50 to 1000.
 const MAX_SEARCHES_PER_RUN = 10
 const MAX_FETCHES_PER_RUN = 20
 const MAX_QUERY_LENGTH = 200

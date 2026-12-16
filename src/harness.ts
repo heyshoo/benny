@@ -72,8 +72,9 @@ const createAssistantHarness = (env: Env, openCodeApiKey: () => string | undefin
 
             return PiDurableHarness.open(storage, { models, registry, onWake, settings: { compaction: compactionSettings } }, context);
         },
-        // Most tool rounds one run takes, so a run cannot loop forever (requirement 28).
-        defaults: { model: defaultModel, thinkingLevel: "max", maxTurns: 50 },
+        // Most tool rounds one run takes, so a run cannot loop forever (requirement 28). The turn
+        // budget in `run-guards.ts` asks for an answer before it: wrap up at step 980, tools off at 995.
+        defaults: { model: defaultModel, thinkingLevel: "max", maxTurns: 1000 },
     });
 
     return { harness, registry };

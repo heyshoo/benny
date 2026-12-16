@@ -118,7 +118,7 @@ export class SandboxDO extends DurableObject<Env> implements SandboxClient {
         // `shutdown` is the only other place that clears the mark, and `PiAgent` only logs when it
         // fails, so one lost shutdown would refuse every command of this thread for good. A run past
         // its limit is over, so the next run's sources clear its mark. A mark under the limit belongs
-        // to a run still going and stays, so this cannot open the 30-minute cap.
+        // to a run still going and stays, so this cannot open the 4-hour cap.
         const startedAt = await this.ctx.storage.get<number>('startedAt')
         if (startedAt !== undefined && Date.now() - startedAt > SANDBOX_RUN_LIMIT_MS) {
             // The container goes while the expired mark still refuses every command, so no command
@@ -161,7 +161,7 @@ export class SandboxDO extends DurableObject<Env> implements SandboxClient {
      * the caller's `RepoDO` stops tarring.
      */
     async start({ archive }: StartRequest): Promise<StartResult> {
-        // A run past its 30 minutes gets no start, as it gets no command. Nobody reads the archive
+        // A run past its 4 hours gets no start, as it gets no command. Nobody reads the archive
         // then, so it is cancelled and the caller's `RepoDO` stops tarring.
         try {
             await this.#refuseWhenOverRunLimit()
@@ -328,20 +328,20 @@ export class SandboxDO extends DurableObject<Env> implements SandboxClient {
         })
     }
 
-    /** Destroys the container and clears the 30-minute mark. Safe to call when nothing runs. */
+    /** Destroys the container and clears the 4-hour mark. Safe to call when nothing runs. */
     async shutdown({ reason }: { reason: string }): Promise<void> {
         // A running command is not waited for, on purpose: a stop destroys the container under it.
         // A start in flight is still copying files into the container, so destroy it after that.
         await this.#starting?.catch(() => {})
         await this.#destroyContainer(reason)
         await this.ctx.storage.deleteAlarm()
-        // Only the end of a run clears the mark, so the next run starts with its own 30 minutes.
+        // Only the end of a run clears the mark, so the next run starts with its own 4 hours.
         await this.ctx.storage.delete('startedAt')
     }
 
     async alarm(): Promise<void> {
         // The container goes, but `startedAt` stays: every command is refused until the run ends
-        // and `shutdown` clears it, so the alarm cannot hand out a fresh 30 minutes.
+        // and `shutdown` clears it, so the alarm cannot hand out a fresh 4 hours.
         await this.#destroyContainer('run time limit')
     }
 
@@ -511,12 +511,12 @@ export class SandboxDO extends DurableObject<Env> implements SandboxClient {
     }
 
     /**
-     * The 30-minute alarm destroys the container and leaves `startedAt`; this keeps a command from
+     * The 4-hour alarm destroys the container and leaves `startedAt`; this keeps a command from
      * starting a new one, until the run ends and `shutdown` clears the mark.
      */
     async #refuseWhenOverRunLimit(): Promise<void> {
         const startedAt = await this.ctx.storage.get<number>('startedAt')
         if (startedAt === undefined || Date.now() - startedAt <= SANDBOX_RUN_LIMIT_MS) return
-        throw new Error('The sandbox reached its 30-minute limit: stop running things and report what you have')
+        throw new Error('The sandbox reached its 4-hour limit: stop running things and report what you have')
     }
 }

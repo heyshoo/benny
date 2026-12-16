@@ -263,7 +263,7 @@ const buildAppBot = (app: GitHubApp): AppBot => {
                 log('write access check failed', { threadId, requestId, user: message.author.userName, error: String(error) })
             }
 
-            // A request may run for 30 minutes, longer than this webhook lives, so start the run and
+            // A request may run for 4 hours, longer than this webhook lives, so start the run and
             // return: the thread's PiAgent reports the reply, the footnote and the reactions itself.
             await agent.start({
                 threadId,

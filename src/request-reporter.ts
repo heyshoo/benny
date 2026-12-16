@@ -20,8 +20,8 @@ const stoppedText = '⏹ I stopped this request because a member asked me to.'
 const joinedText = '➕ Benny added this to the request it is working on. One reply answers both.'
 /** `marked`: the paused mark is in ChatStateDO, so a reply in the thread continues the work. */
 const pausedText = (marked: boolean) => marked
-    ? '⏸ I worked for 30 min and stopped. A member with write access can reply in this thread to let me continue; mention me in that reply if the work changes GitHub.'
-    : '⏸ I worked for 30 min and stopped. Mention me to continue.'
+    ? '⏸ I worked for 4 hours and stopped. A member with write access can reply in this thread to let me continue; mention me in that reply if the work changes GitHub.'
+    : '⏸ I worked for 4 hours and stopped. Mention me to continue.'
 
 /** A reason that is a raw JavaScript error (`Error: Peer closed WebSocket ...`, `TypeError: ...`) rather than words for people. */
 const RAW_ERROR = /^(?:[A-Z]\w*)?Error\b/
@@ -246,7 +246,7 @@ export const requestReporter = (appBot: AppBot) => {
     }
 
     /**
-     * Turns the status comment into "stopped at 30 minutes" and marks the thread paused. Returns
+     * Turns the status comment into "stopped at 4 hours" and marks the thread paused. Returns
      * whether the mark is set, which decides the text: without the mark the bot does not treat a plain
      * reply as a go-ahead, so the text must not promise one.
      */
@@ -263,7 +263,7 @@ export const requestReporter = (appBot: AppBot) => {
             log('request report step failed', { threadId, requestId: requestMessageId, step: 'mark thread paused', error: String(error) })
         }
 
-        // The text names the limit itself (30 min), not the elapsed time, so it reads the same every time.
+        // The text names the limit itself (4 hours), not the elapsed time, so it reads the same every time.
         await editStatus(threadId, requestMessageId, statusId, pausedText(marked), 'paused')
         await bestEffort(threadId, requestMessageId, 'remove eyes', () => github.removeReaction(threadId, requestMessageId, 'eyes'))
         return marked

@@ -87,6 +87,6 @@ export const SANDBOX_REPO_DIR = '/workspace/repo'
 /** Name of the R2 binding in `env` that holds the dependency stores (pnpm's and npm's), as `DirectoryBackup` reads it. */
 export const CACHE_BUCKET_BINDING = 'DEPENDENCY_CACHE'
 /** A run's sandbox stops after this long, whatever it is doing (requirements 28, 42). */
-export const SANDBOX_RUN_LIMIT_MS = 30 * 60 * 1000
+export const SANDBOX_RUN_LIMIT_MS = 4 * 60 * 60 * 1000
 /** A container with no call for this long stops itself (requirement 10). */
 export const SANDBOX_IDLE_MS = 5 * 60 * 1000

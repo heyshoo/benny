@@ -2,12 +2,13 @@ import { Agent } from "agents";
 import { Workspace, getWorkspace, type WorkspaceStub } from "@cloudflare/computer";
 import { WorkerShellBackend } from "@cloudflare/computer/backends/worker-shell";
 import { createGitClient } from "@cloudflare/computer/git";
-import { ConversationBusy, defineExtension, hook, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { ConversationBusy, defineExtension, GenerationTask, hook, LiveDoc, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 import { codemodeExtension, scriptSandbox } from './codemode'
 import { codemodeLimitHooks, type CodemodeCallKind } from './codemode-limits'
 import { createHarness } from './harness'
 import type { Harness, RunUsage } from './harness-contract'
 import { log, type LogIds } from './log'
+import { budgetRequest, LoopGuard, piRunBudget, TOOLS_OFF_TEXT, toolsAreOff, type PiRunBudget } from './run-guards'
 import { CLAUDE_CODE_DEFAULT_MODEL, type AgentWorkspace, type ToolTaskAccess } from './claude-code-run'
 import { claudeCodeTool, claudeCodeToolBindings } from './claude-code-tool'
 import { answerMcpRequest, mcpTools, newTaskToken, servedTools, taskTokenKey, toolAccessFor, TASK_TOKEN_KEY_PREFIX, unknownTaskReply, type McpReply, type McpRequest, type McpTools, type McpTask } from './mcp-tools'
@@ -178,13 +179,21 @@ type RunToolAccess = { runId: string; mayWrite: boolean; canRunCode: boolean }
 const RUN_TOOL_ACCESS_KEY = 'runToolAccess'
 /** The model the thread's runs use; absent means the harness's own default (`#currentModel`). */
 const THREAD_MODEL_KEY = 'threadModel'
-/** How often `checkPendingRequests` edits the status comments and checks the 30-minute limit (requirement 31). */
+/**
+ * The turn budget of the current pi run (`run-guards.ts`): its clock and the notes it was given, in
+ * `ctx.storage.kv` so an eviction keeps them: every later request must carry each note at the same
+ * place, or the prompt cache is lost. Named by the bot's run and the pi run, so a new pi run (a late
+ * follower's, or a summary) starts with none and nothing has to clear them.
+ */
+const PI_RUN_BUDGET_KEY = 'budgetThisPiRun'
+/** How often `checkPendingRequests` edits the status comments and checks the 4-hour limit (requirement 31). */
 const CHECK_INTERVAL_SECONDS = 60
-/** A run this long pauses and waits for a go-ahead (requirement 33). */
-const RUN_LIMIT_MS = 30 * 60 * 1000
+/** A run this long pauses and waits for a go-ahead (requirement 33). The turn budget turns tools off 237 minutes into a pi run, so the run's first pi run answers before this; a late follower's pi run has its own clock. */
+const RUN_LIMIT_MS = 4 * 60 * 60 * 1000
 /** Asked of a run that used every tool step of its limit, so the reader still gets what it found. */
-const SUMMARY_PROMPT = 'You reached the limit of tool steps for this request. Do not call any tools. ' +
-    'Reply now with what you found so far, and say what is still left to check.'
+const SUMMARY_PROMPT = '[System note, not from the user] Do not call any tools. Reply now with what you found so far, ' +
+    'and say what is still left to check. This applies to the current request only. ' +
+    'Do not mention steps, limits or budgets to the user; if the work is unfinished, say so and offer to continue.'
 
 /** A pending request's run id; a record written before runs had ids belongs to a run of its own. */
 const pendingRunId = (request: PendingRequest): string => request.runId ?? request.requestMessageId
@@ -248,6 +257,9 @@ export class PiAgent extends Agent<Env> {
     // request also resets the run's code mode counts, which can only allow more scripts, up to one
     // more set of caps.
     #runId: string | undefined
+    // The pi run's model calls in a row (`run-guards.ts`). Kept in memory: an eviction mid-run only
+    // starts the count again, which allows a few more repeats and never blocks a call wrongly.
+    #loopGuard = new LoopGuard()
     // The App this thread belongs to, from the App id in this object's own name (a name without a
     // prefix is the original App), and its reporter.
     #appBot = () => appBot(appIdOfObjectName(this.ctx.id.name))
@@ -480,6 +492,68 @@ export class PiAgent extends Agent<Env> {
         }
         const offeredToModel = (tool: ToolRegistration) => !tool.callers || tool.callers.includes('model')
         this.#githubWriteTools = [...github_.writeTools, ...branch_.tools, ...(branchFiles.tools ?? []).filter(offeredToModel), ...this.#cronTools]
+        // The run guards (`run-guards.ts`): the turn budget's notes before each model request, and
+        // before each tool call the tools-off block and the loop guard. Installed before code mode's
+        // caps, so a call refused because tools are off is not counted against a script.
+        registry.install(defineExtension({
+            name: 'run-guards',
+            hooks: [
+                hook(GenerationTask, {
+                    beforeRequest: async ({ messages }, api, context) => {
+                        const runId = await this.#currentRunId()
+                        if (runId === undefined) return undefined
+                        // `turns` counts the pi run's tool rounds so far, and a model request that
+                        // comes back with tool calls starts one, so this request is the pi run's next
+                        // step. A retried request keeps its step.
+                        const live = await api.snapshot(LiveDoc, api.conversationId, context)
+                        const step = (live?.run?.taskId === api.taskId ? live.run.turns : 0) + 1
+                        // The pi run is named by its first entry, which stays as its generations hand
+                        // over; a late follower's input starts a new one. The bot submits no `continue`,
+                        // so `first` is always set; the task id is a fallback that keeps it a string.
+                        const firstEntry = live?.run?.first
+                        const piRun = firstEntry !== undefined ? `entry:${firstEntry}` : `task:${api.taskId}`
+                        const now = Date.now()
+                        const { budget, started } = piRunBudget(this.ctx.storage.kv.get<PiRunBudget>(PI_RUN_BUDGET_KEY), runId, piRun, now)
+                        // A new pi run's first call repeats nothing, also when it is the same bot run.
+                        if (started) this.#loopGuard.reset()
+                        const elapsedMs = now - budget.startedAt
+                        const decision = budgetRequest({ messages, notes: budget.notes, step, elapsedMs, now })
+                        // Stored on a new pi run too, so `beforeTool` reads this pi run's clock.
+                        if (started || decision.notesChanged) {
+                            this.ctx.storage.kv.put<PiRunBudget>(PI_RUN_BUDGET_KEY, { ...budget, notes: decision.notes })
+                        }
+                        if (started) log('run budget started', { runId, piRun, step })
+                        if (decision.added) {
+                            log('run budget note', { runId, piRun, stage: decision.added.stage, step, elapsedMs })
+                        } else if (decision.notesChanged && !started) {
+                            log('run budget notes moved', { runId, piRun, step, reason: 'note anchor compacted away' })
+                        }
+                        return { messages: decision.messages }
+                    },
+                }),
+                hook(ToolTask, {
+                    beforeTool: async (call) => {
+                        // Every tool call follows a model request of its pi run, which stored that
+                        // pi run's budget, so the stored one is current while the bot's run is.
+                        const runId = await this.#currentRunId()
+                        const stored = this.ctx.storage.kv.get<PiRunBudget>(PI_RUN_BUDGET_KEY)
+                        const budget = runId !== undefined && stored?.runId === runId ? stored : undefined
+                        const elapsedMs = budget ? Date.now() - budget.startedAt : 0
+                        if (budget && toolsAreOff(budget.notes, elapsedMs)) {
+                            log('tool blocked by run guard', { guard: 'tools-off', name: call.name, callId: call.id, nested: call.parent !== undefined, runId, piRun: budget.piRun, elapsedMs })
+                            return { block: TOOLS_OFF_TEXT }
+                        }
+                        // Only the model's own calls: a script's calls are capped by code mode's limits,
+                        // and counting them here would reset the count between two identical scripts.
+                        if (call.parent) return undefined
+                        const loopBlock = this.#loopGuard.check(call.id, call.name, call.arguments)
+                        if (loopBlock === undefined) return undefined
+                        log('tool blocked by run guard', { guard: 'loop', name: call.name, callId: call.id, runId })
+                        return { block: loopBlock }
+                    },
+                }),
+            ],
+        }))
         // Code mode (requirement 16): the `codemode` tool next to the direct ones, and the caps on the
         // scripts one run may make and the nested calls they make. Nothing here runs when the flag is off.
         if (this.#codeModeEnabled) {
@@ -1055,6 +1129,8 @@ export class PiAgent extends Agent<Env> {
         if (startsRun) this.ctx.storage.kv.put<RunWriteCounts>(RUN_WRITES_KEY, NO_RUN_WRITES)
         // And for the token of each other repo a read names: a new run finds it again.
         if (startsRun) this.#repoOctokits.clear()
+        // And for the loop guard: a new run's first call repeats nothing.
+        if (startsRun) this.#loopGuard.reset()
         // The GitHub tools get a fresh installation token at each call from this id; it is not a
         // secret, and a token would expire mid-thread (batch 5 spike).
         this.ctx.storage.kv.put<number>(INSTALLATION_ID_KEY, installationId)
@@ -1099,7 +1175,7 @@ export class PiAgent extends Agent<Env> {
 
         const pendingRequests = await this.#updatePendingRequests((pendingRequests) => {
             // A follower copies its run leader's clock and transcript base, so the one reply's
-            // footnote and the 30-minute limit count the whole run. Known gap: a follower that
+            // footnote and the 4-hour limit count the whole run. Known gap: a follower that
             // came as the run was answering gets a run of its own, and its footnote then also
             // counts the leader's tokens and time.
             const leaderEntry = joined ? Object.entries(pendingRequests).find(([, request]) => !request.joined) : undefined
@@ -1180,7 +1256,7 @@ export class PiAgent extends Agent<Env> {
 
     /**
      * The run's timer: every 60 s it shows the elapsed time on each status comment, pauses a run
-     * that reached the 30-minute limit (requirement 33), and waits again for the requests this
+     * that reached the 4-hour limit (requirement 33), and waits again for the requests this
      * object lost on an eviction. Public because `schedule` calls it by name.
      */
     async checkPendingRequests(): Promise<void> {
@@ -1239,7 +1315,7 @@ export class PiAgent extends Agent<Env> {
                 return true
             })
             // Every request of the run is reported, so nothing needs the container again. The
-            // sandbox's own 30-minute alarm is the backstop if this call never arrives. `request`
+            // sandbox's own 4-hour alarm is the backstop if this call never arrives. `request`
             // is this check's own copy, read before those records went, so it still names the run.
             await this.#stopRunContainers('paused', pendingRunId(request))
         }
@@ -1347,7 +1423,7 @@ export class PiAgent extends Agent<Env> {
                 })
             }
         } else if (request.endReason === 'paused') {
-            // A firing that hits the 30-minute limit fails, so a cron that always times out pauses.
+            // A firing that hits the 4-hour limit fails, so a cron that always times out pauses.
             firingOutcome = 'failed'
             // `checkPendingRequests` reports a pause, the run's leader and its followers together.
         } else if (request.endReason === 'stopped') {

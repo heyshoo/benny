@@ -26,7 +26,7 @@ const KEPT_FIRINGS = 7
  */
 export const CHECKED_FIRINGS = 25
 
-/** How one firing ended. `stopped` is a member's stop, so it counts neither way; the 30-minute pause is `failed`. */
+/** How one firing ended. `stopped` is a member's stop, so it counts neither way; the 4-hour pause is `failed`. */
 export type FiringOutcome = 'running' | 'replied' | 'failed' | 'stopped' | 'skipped'
 
 export type CronFiring = { at: number; outcome: FiringOutcome; requestId?: string; note?: string }
