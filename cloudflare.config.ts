@@ -15,11 +15,6 @@ const sandbox = defineContainer({
 // the list in that page's "Remote sandbox in dev".
 const REMOTE_SANDBOX_WORKER = "bobby-sandbox-dev";
 
-// Which GitHub App Benny answers as: `bobby-sb` when deployed, `bobby-local` everywhere else.
-// `userId` is the numeric id of the App's `<slug>[bot]` account (api.github.com/users/<slug>%5Bbot%5D).
-const PRODUCTION_APP = { slug: "bobby-sb", userId: "356604674" };
-const LOCAL_APP = { slug: "bobby-local", userId: "359884495" };
-
 // Claude Code is every thread's harness (issue #61) in production and in `npm run dev:claude-code`
 // (the `claude-code` mode); plain `pnpm dev` runs `pi`. Its containers run in a deployed agent
 // Worker (`agent/cloudflare.config.ts`), reached through `AGENT_SERVICE`; they call Benny's `/mcp`
@@ -41,7 +36,15 @@ export default defineConfig(({ mode }) => {
 	const claudeCode = production || mode === CLAUDE_CODE_MODE;
 	const claudeCodeTool = mode === CLAUDE_CODE_TOOL_MODE;
 	const agent = claudeCode || claudeCodeTool ? (production ? PRODUCTION_AGENT : DEV_AGENT) : undefined;
-	const publicBaseUrl = agent && loadEnv(mode ?? '', process.cwd(), '')[agent.publicBaseUrlName];
+	const dotEnv = loadEnv(mode ?? '', process.cwd(), '');
+	const publicBaseUrl = agent && dotEnv[agent.publicBaseUrlName];
+	// Each Cloudflare account has its own `APPS_DB`, so its id comes from that account's `.env`.
+	const appsDatabaseId = dotEnv.APPS_DB_ID;
+	if (!appsDatabaseId) throw new Error('Set APPS_DB_ID in .env: the id of this account\'s APPS_DB D1 database (see .env.example).');
+	// Which GitHub App Benny answers as, also per deployment: the App's slug and the numeric id of
+	// its `<slug>[bot]` account (api.github.com/users/<slug>%5Bbot%5D). Neither is secret.
+	const { BOT_USERNAME: botUsername, BOT_USER_ID: botUserId } = dotEnv;
+	if (!botUsername || !botUserId) throw new Error('Set BOT_USERNAME and BOT_USER_ID in .env (see .env.example).');
 	// Without it the agent's containers have no `/mcp` to call, and every Claude Code task fails later.
 	if (agent && !publicBaseUrl) throw new Error(`Set ${agent.publicBaseUrlName} in .env: the mode "${mode}" needs it (see .env.example).`);
 	const remoteSandbox = !production;
@@ -62,9 +65,8 @@ export default defineConfig(({ mode }) => {
 			env: {
 				// `development` in `.env` lets logs carry private text (src/log.ts); anything else keeps it out.
 				ENVIRONMENT: bindings.text('production'),
-				// `mode` is "production" only when `pnpm deploy` passes `--mode production`.
-				BOT_USERNAME: bindings.text(mode === "production" ? PRODUCTION_APP.slug : LOCAL_APP.slug),
-				BOT_USER_ID: bindings.text(mode === "production" ? PRODUCTION_APP.userId : LOCAL_APP.userId),
+				BOT_USERNAME: bindings.text(botUsername),
+				BOT_USER_ID: bindings.text(botUserId),
 				GITHUB_APP_ID: bindings.secret(),
 				GITHUB_WEBHOOK_SECRET: bindings.secret(),
 				GITHUB_PRIVATE_KEY: bindings.secret(),
@@ -74,7 +76,7 @@ export default defineConfig(({ mode }) => {
 				OPENROUTER_KEY: bindings.secret(),
 				// Every GitHub App but the one above, with its encrypted secrets (src/github/apps.ts,
 				// docs/multi-app/plan.md). `APP_SECRETS_KEY` decrypts them.
-				APPS_DB: bindings.d1({ id: "b656a52d-62d7-4a49-aba3-47e2c8df6b97" }),
+				APPS_DB: bindings.d1({ id: appsDatabaseId }),
 				APP_SECRETS_KEY: bindings.secret(),
 				// The cron list's Cloudflare Access app (`src/cron-list.ts`): the team domain, such as
 				// `example.cloudflareaccess.com`, and the app's Application Audience (AUD) tag. Without

@@ -10,6 +10,12 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # cloudflare.config.ts refuses to load without these (each deployment sets its own in .env);
+    # typecheck only needs them to exist.
+    env:
+      APPS_DB_ID: 00000000-0000-0000-0000-000000000000
+      BOT_USERNAME: ci-bot
+      BOT_USER_ID: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
