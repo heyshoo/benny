@@ -45,6 +45,11 @@ export default defineConfig(({ mode }) => {
 	// its `<slug>[bot]` account (api.github.com/users/<slug>%5Bbot%5D). Neither is secret.
 	const { BOT_USERNAME: botUsername, BOT_USER_ID: botUserId } = dotEnv;
 	if (!botUsername || !botUserId) throw new Error('Set BOT_USERNAME and BOT_USER_ID in .env (see .env.example).');
+	// The harness every thread runs on, also per deployment. Production must name it, so a checkout
+	// without it stops here instead of quietly running another harness; a dev mode picks its own
+	// (`claude-code` in the `claude-code` mode, `pi` otherwise) unless `.env` names one.
+	if (production && !dotEnv.HARNESS) throw new Error('Set HARNESS in .env.production: `pi` or `claude-code` (see .env.example).');
+	const harness = dotEnv.HARNESS || (claudeCode ? 'claude-code' : 'pi');
 	// Without it the agent's containers have no `/mcp` to call, and every Claude Code task fails later.
 	if (agent && !publicBaseUrl) throw new Error(`Set ${agent.publicBaseUrlName} in .env: the mode "${mode}" needs it (see .env.example).`);
 	const remoteSandbox = !production;
@@ -92,7 +97,7 @@ export default defineConfig(({ mode }) => {
 				CODEMODE_ENABLED: bindings.text('true'),
 				// The harness every thread runs on (issue #61): `pi` (pi-durable) or `claude-code`. Read once
 				// per `PiAgent` in `src/harness.ts`; any other value fails there.
-				HARNESS: bindings.text(claudeCode ? 'claude-code' : 'pi'),
+				HARNESS: bindings.text(harness),
 				// pi's `claude_code` tool: only the exact `'true'`, with `AGENT_SERVICE` bound, offers it.
 				CLAUDE_CODE_TOOL_ENABLED: bindings.text(claudeCodeTool ? 'true' : 'false'),
 				...(agent
