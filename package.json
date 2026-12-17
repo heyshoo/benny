@@ -23,11 +23,11 @@
 		"probe:mcp": "tsx scripts/probe-mcp.mjs",
 		"probe:claude-code-run": "tsx scripts/probe-claude-code-run.mjs",
 		"app:create": "node --env-file=.env scripts/create-github-app.mjs",
-		"app:add": "node --experimental-strip-types --no-warnings --env-file=.env scripts/app-add.ts",
-		"app:set": "node --experimental-strip-types --no-warnings --env-file=.env scripts/app-set.ts",
+		"app:add": "node --experimental-strip-types --no-warnings --env-file=.env --env-file-if-exists=.env.production scripts/app-add.ts",
+		"app:set": "node --experimental-strip-types --no-warnings --env-file=.env --env-file-if-exists=.env.production scripts/app-set.ts",
 		"db:generate": "drizzle-kit generate",
-		"db:migrate:local": "cf d1 migrations apply b656a52d-62d7-4a49-aba3-47e2c8df6b97 --local",
-		"db:migrate:remote": "cf d1 migrations apply b656a52d-62d7-4a49-aba3-47e2c8df6b97"
+		"db:migrate:local": "node --env-file=.env -e \"require('node:child_process').execFileSync('cf', ['d1', 'migrations', 'apply', process.env.APPS_DB_ID, '--local'], { stdio: 'inherit' })\"",
+		"db:migrate:remote": "node --env-file=.env --env-file-if-exists=.env.production -e \"require('node:child_process').execFileSync('cf', ['d1', 'migrations', 'apply', process.env.APPS_DB_ID], { stdio: 'inherit' })\""
 	},
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "beta",

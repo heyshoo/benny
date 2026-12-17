@@ -20,8 +20,10 @@ import { encryptAppSecret } from '../src/github/app-secrets.ts'
 // has no D1 query endpoint (`cf d1 query --local` answers 404, and `cf d1 migrations apply --local`
 // still works).
 
-/** The `APPS_DB` D1 database (`cloudflare.config.ts`); `cf d1` takes the id, not the binding name. */
-const DATABASE_ID = 'b656a52d-62d7-4a49-aba3-47e2c8df6b97'
+/** The `APPS_DB` D1 database (`cloudflare.config.ts`); `cf d1` takes the id, not the binding name.
+ *  `.env.production`, when there is one, overrides `.env` (package.json), so `--remote` writes to the deployed account's database. */
+const DATABASE_ID = process.env.APPS_DB_ID
+if (!DATABASE_ID) throw new Error('Set APPS_DB_ID in .env: the id of this account\'s APPS_DB D1 database.')
 
 const usage = 'Usage: pnpm app:add <slug> [--harnesses pi] [--providers opencode-go] [--remote]'
 
