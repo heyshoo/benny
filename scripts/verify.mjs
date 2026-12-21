@@ -29,7 +29,7 @@ const flagValue = (name, fallback) => {
 const flagNames = ['repo', 'bot', 'port', 'log']
 const scenarioNames = args.filter((arg, index) => !arg.startsWith('--') && !flagNames.some((name) => args[index - 1] === `--${name}`))
 
-const testRepo = flagValue('repo', 'madscientist111/pi-durable-test')
+const testRepo = flagValue('repo', 'heyshoo/pi-durable-test')
 const botLogin = `${flagValue('bot', 'bobby-local')}[bot]`
 const botMention = `@${flagValue('bot', 'bobby-local')}`
 const devServer = `http://127.0.0.1:${flagValue('port', '8787')}`

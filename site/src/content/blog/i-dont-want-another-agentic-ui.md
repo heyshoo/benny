@@ -53,4 +53,4 @@ Honestly, this started as a learning project, lol. Halfway through I realised it
 
 It's still an experiment that runs my own work. I only use it on repos where I know who comments, because text from outsiders can still steer a run. That's in the README too.
 
-Benny is MIT licensed. [Read the code on GitHub](https://github.com/madscientist111/benny), copy what you like, or fork it and run your own factory where your team already works.
+Benny is MIT licensed. [Read the code on GitHub](https://github.com/heyshoo/benny), copy what you like, or fork it and run your own factory where your team already works.

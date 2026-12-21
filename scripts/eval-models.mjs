@@ -10,13 +10,13 @@ import { parseArgs } from 'node:util'
 // taken from the repo itself, and one JSON line per case goes to --out.
 //
 //   node --env-file=.env scripts/eval-models.mjs --models kimi-k3,glm-5.3 --out results.jsonl
-//   [--repo madscientist111/pi-durable-test] [--cases C1,C3] [--parallel 4] [--server http://localhost:8787]
+//   [--repo heyshoo/pi-durable-test] [--cases C1,C3] [--parallel 4] [--server http://localhost:8787]
 
 const { values: options } = parseArgs({
     options: {
         models: { type: 'string' },
         cases: { type: 'string' },
-        repo: { type: 'string', default: 'madscientist111/pi-durable-test' },
+        repo: { type: 'string', default: 'heyshoo/pi-durable-test' },
         out: { type: 'string', default: 'eval-results.jsonl' },
         parallel: { type: 'string', default: '4' },
         server: { type: 'string', default: 'http://localhost:8787' },
@@ -55,7 +55,7 @@ const lineCountsRight = (reply) => Object.entries(SOURCE_FILE_LINES).filter(([pa
     return reply.split('\n').some((line) => line.includes(name) && new RegExp(`\\b${lines}\\b`).test(line.replace(name, '')))
 }).length
 
-/** The real requests (comment ids in madscientist111/pi-durable-test and bobby), each with its check. */
+/** The real requests (comment ids in heyshoo/pi-durable-test and bobby), each with its check. */
 const CASES = {
     C1: {
         source: 6916289908,
@@ -172,7 +172,7 @@ const evaluateCase = async (model, caseName) => {
     const evalCase = CASES[caseName]
     const issue = await github('POST', `/repos/${options.repo}/issues`, {
         title: `[model eval] ${model} ${caseName}`,
-        body: `Replays real request ${evalCase.source} on \`${model}\` (scripts/eval-models.mjs in madscientist111/bobby). Safe to close.`,
+        body: `Replays real request ${evalCase.source} on \`${model}\` (scripts/eval-models.mjs in heyshoo/bobby). Safe to close.`,
     })
     const startedAt = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
     const comment = await github('POST', `/repos/${options.repo}/issues/${issue.number}/comments`, {
