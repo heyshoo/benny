@@ -26,4 +26,4 @@ Devin, Capy, and Factory's Droids are the established products here, and Benny d
 
 ## Run it yourself
 
-There is no hosted Benny to buy: you run it locally with `pnpm dev` and a webhook tunnel, or on your Cloudflare account with Workers, Durable Objects, and containers running Claude Code so your laptop can be off. GitHub is the focus first, followed by Slack, other integrations, and eventually Benny's own interface. The repo is at https://github.com/madscientist111/benny under the MIT licence. Read it, copy what you like, or fork it.
+There is no hosted Benny to buy: you run it locally with `pnpm dev` and a webhook tunnel, or on your Cloudflare account with Workers, Durable Objects, and containers running Claude Code so your laptop can be off. GitHub is the focus first, followed by Slack, other integrations, and eventually Benny's own interface. The repo is at https://github.com/heyshoo/benny under the MIT licence. Read it, copy what you like, or fork it.

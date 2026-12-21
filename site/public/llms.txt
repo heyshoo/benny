@@ -14,8 +14,8 @@ Every issue gets its own agent, which keeps its context and its work branch and 
 
 ## Project
 
-- [GitHub repository](https://github.com/madscientist111/benny): the source, MIT licensed.
-- [README](https://github.com/madscientist111/benny#readme): why it was built, how it is built, what it may and may not do, and its limitations.
+- [GitHub repository](https://github.com/heyshoo/benny): the source, MIT licensed.
+- [README](https://github.com/heyshoo/benny#readme): why it was built, how it is built, what it may and may not do, and its limitations.
 
 ## Background
 
